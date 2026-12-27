@@ -11,7 +11,7 @@ import {
   TYPES, ESSAY_SIZES, ESSAY_ROWS, CIRCLED, toList, isEmpty, hasKey, gradeStudent,
   fmtAnswer, fmtKey, totalPoints
 } from './grading.js';
-import { analyzeExam, analyzeAnswerKey } from './ai.js';
+import { analyzeExam, analyzeAnswerKey, generateFeedback } from './ai.js';
 
 // ───────────────────────── 공통 도구 ─────────────────────────
 const $app = document.getElementById('app');
@@ -177,14 +177,29 @@ function studentExamList(me) {
   clearListeners();
   const token = routeToken;
   const box = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
+  const resBox = h('div');
+  // 채점이 끝나 공개된 시험 중 내가 본 시험
+  async function paintResults(done, my) {
+    const rs = await Promise.all(done.map((e) => Promise.all([val(`results/${e.id}/${me.id}`), val(`reflect/${e.id}/${me.id}`)]).then((v) => v, () => null)));
+    if (my !== seq || token !== routeToken) return;
+    const mine = done.map((e, i) => ({ e, res: rs[i] && rs[i][0], refl: rs[i] && rs[i][1] })).filter((x) => x.res).slice(0, 12);
+    put(resBox, mine.length ? h('h2', { style: 'margin-top:26px' }, '채점 결과와 되돌아보기') : null, mine.map(({ e, res, refl }) => {
+      const nWrong = toList(res.items).filter((it) => it && it.w).length;
+      const badge = !nWrong ? h('span', { class: 'badge open' }, '모두 맞았어요') : refl && refl.submitted ? h('span', { class: 'badge open' }, '되돌아보기 완료 · 피드백 보기') : h('span', { class: 'badge warn' }, `틀린 문항 ${nWrong}개 · 되돌아보기를 써 보세요`);
+      return h('div', { class: 'card exam-item' },
+        h('div', null, h('div', { class: 'title' }, e.title), h('div', { class: 'muted small' }, `${e.date || ''} · ${res.total} / ${res.full}점` + (res.pending ? ' (채점 중인 문항 있음)' : '')), badge),
+        h('span', { class: 'spacer' }), h('button', { class: nWrong && !(refl && refl.submitted) ? 'primary' : '', onclick: () => studentResult(me, e) }, '결과 보기'));
+    }));
+  }
   show(
     h('div', { class: 'topbar' },
       h('h1', null, me.label), h('span', { class: 'spacer' }),
       h('button', { class: 'sm', onclick: async () => { if (await confirmBox('다른 학생으로 바꿀까요?', '바꾸기')) { LS.set('studentId', null); route(); } } }, '내가 아니에요')),
-    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, teacherLink());
+    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, resBox, teacherLink());
   let seq = 0;
   listen('exams', async (obj) => {
     const my = ++seq;
+    paintResults(sortExams(obj).filter((e) => e.status === 'closed' && e.released), my);
     const open = sortExams(obj).filter((e) => e.status === 'open');
     const subs = await Promise.all(open.map((e) => get(R(`subs/${e.id}/${me.id}`)).then((s) => ({ ok: true, v: s.val() }), () => ({ ok: false }))));
     if (my !== seq || token !== routeToken) return;
@@ -420,7 +435,7 @@ function examsTab() {
     const t = title.value.trim();
     if (!t) { toast('시험 이름을 입력하세요'); return; }
     const id = push(R('exams')).key;
-    await set(R(`exams/${id}`), { title: t, date: today(), status: 'draft', allowWithdraw: true, createdAt: Date.now() });
+    await set(R(`exams/${id}`), { title: t, date: today(), status: 'draft', allowWithdraw: true, released: true, showAnswer: false, createdAt: Date.now() });
     T.examId = id; T.sub = 'edit'; teacherHome();
   };
   title.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
@@ -449,7 +464,7 @@ async function startExam(e) {
 }
 async function deleteExam(e) {
   if (!(await confirmBox(`"${e.title}" 시험을 삭제할까요?\n학생 답안과 채점 결과도 모두 지워지며 되돌릴 수 없습니다.`, '삭제', 'danger'))) return;
-  await update(R('/'), { [`exams/${e.id}`]: null, [`keys/${e.id}`]: null, [`subs/${e.id}`]: null, [`manual/${e.id}`]: null });
+  await update(R('/'), { [`exams/${e.id}`]: null, [`keys/${e.id}`]: null, [`subs/${e.id}`]: null, [`manual/${e.id}`]: null, [`results/${e.id}`]: null, [`reflect/${e.id}`]: null, [`unlock/${e.id}`]: null, [`explain/${e.id}`]: null, [`fb/${e.id}`]: null });
   toast('삭제했습니다');
 }
 
@@ -459,7 +474,7 @@ async function examPage() {
   const raw = await val(`exams/${id}`);
   if (!raw) { T.examId = null; return teacherHome(); }
   const exam = { id, ...raw, questions: toList(raw.questions) };
-  const subTabs = [['edit', '문항·정답'], ['monitor', '진행 현황'], ['result', '채점 결과']];
+  const subTabs = [['edit', '문항·정답'], ['monitor', '진행 현황'], ['result', '채점 결과'], ['reflect', '되돌아보기']];
   const body = h('div');
   teacherShell(
     h('div', { class: 'row' }, h('button', { class: 'sm noprint', onclick: () => { T.examId = null; teacherHome(); } }, '← 시험 목록'), h('h2', { style: 'margin:0' }, exam.title), statusBadge(exam.status)),
@@ -467,6 +482,7 @@ async function examPage() {
     body);
   if (T.sub === 'monitor') monitorView(exam, body);
   else if (T.sub === 'result') resultView(exam, body);
+  else if (T.sub === 'reflect') reflectView(exam, body);
   else editView(exam, body);
 }
 
@@ -474,7 +490,7 @@ async function examPage() {
 async function editView(exam, body) {
   const keys = toList(await val(`keys/${exam.id}`), exam.questions.length);
   const qs = exam.questions.map((q, i) => ({ ...q, key: keys[i] && typeof keys[i] === 'object' ? { ...keys[i] } : {} }));
-  let title = exam.title, allowWithdraw = !!exam.allowWithdraw, dirty = false;
+  let title = exam.title, allowWithdraw = !!exam.allowWithdraw, released = !!exam.released, showAnswer = !!exam.showAnswer, dirty = false;
   const listEl = h('div'), sumEl = h('span', { class: 'muted' });
   const mark = () => { dirty = true; sumEl.textContent = `총 ${qs.length}문항 · ${totalPoints(qs)}점 · 저장 안 됨`; };
   const defaults = (type) => ({ choice: { choices: 5, multi: false }, blanks: { blanks: 2 }, essay: { size: 'M' } }[type] || {});
@@ -510,14 +526,18 @@ async function editView(exam, body) {
     return h('div', { class: 'qedit' },
       h('div', { class: 'head' },
         h('input', { type: 'text', class: 'w80', value: q.label, 'aria-label': '문항 번호', oninput: (e) => { q.label = e.target.value; mark(); } }),
-        h('select', { value: q.type, 'aria-label': '유형', onchange: (e) => { const t = e.target.value; ['choices', 'multi', 'blanks', 'size', 'unit'].forEach((k) => delete q[k]); Object.assign(q, { type: t }, defaults(t)); q.key = {}; mark(); paintExtra(); paintAns(); } },
+        h('select', { value: q.type, 'aria-label': '유형', onchange: (e) => { const t = e.target.value; ['choices', 'multi', 'blanks', 'size', 'unit'].forEach((k) => delete q[k]); Object.assign(q, { type: t }, defaults(t)); q.key = q.key.ex ? { ex: q.key.ex } : {}; mark(); paintExtra(); paintAns(); } },
           Object.entries(TYPES).map(([k, v]) => h('option', { value: k }, v))),
         extra, h('span', { class: 'spacer' }),
         h('label', { class: 'small' }, '배점 ', h('input', { type: 'number', class: 'w80', min: 0, step: 'any', value: q.points, oninput: (e) => { q.points = e.target.value === '' ? 0 : Number(e.target.value); mark(); } })),
         h('button', { class: 'sm', title: '위로', disabled: i === 0, onclick: () => { [qs[i - 1], qs[i]] = [qs[i], qs[i - 1]]; mark(); paintList(); } }, '↑'),
         h('button', { class: 'sm', title: '아래로', disabled: i === qs.length - 1, onclick: () => { [qs[i + 1], qs[i]] = [qs[i], qs[i + 1]]; mark(); paintList(); } }, '↓'),
         h('button', { class: 'sm danger', onclick: () => { qs.splice(i, 1); mark(); paintList(); } }, '삭제')),
-      ansBox);
+      ansBox,
+      h('div', { class: 'ans' }, h('b', { class: 'small' }, '되돌아보기'),
+        h('input', { type: 'text', class: 'w120', value: q.area || '', placeholder: '내용 영역', 'aria-label': '내용 영역', oninput: (e) => { const v = e.target.value.trim(); if (v) q.area = v; else delete q.area; mark(); } }),
+        h('input', { type: 'text', class: 'w240', value: q.element || '', placeholder: '평가 요소', 'aria-label': '평가 요소', oninput: (e) => { const v = e.target.value.trim(); if (v) q.element = v; else delete q.element; mark(); } }),
+        h('textarea', { rows: 2, style: 'flex:1;min-width:260px', value: q.key.ex || '', placeholder: '해설 (틀린 이유를 써서 낸 학생에게만 보입니다)', 'aria-label': '해설', oninput: (e) => { const v = e.target.value.trim(); if (v) q.key.ex = v; else delete q.key.ex; mark(); } })));
   }
   function paintList() {
     listEl.replaceChildren(...(qs.length ? qs.map(qRow) : [h('div', { class: 'card center muted' }, '문항이 없습니다. 위에서 시험지를 올리거나 문항 수를 입력해 만들어 보세요.')]));
@@ -528,8 +548,9 @@ async function editView(exam, body) {
     const questions = qs.map(({ key, ...q }) => ({ ...q, label: String(q.label || '').trim() || '?', points: Number(q.points) || 0 }));
     const keyList = qs.map((q) => ({ t: q.type, ...q.key }));
     try {
-      await update(R('/'), { [`exams/${exam.id}/title`]: title.trim() || exam.title, [`exams/${exam.id}/allowWithdraw`]: allowWithdraw, [`exams/${exam.id}/questions`]: questions.length ? questions : null, [`keys/${exam.id}`]: keyList.length ? keyList : null });
+      await update(R('/'), { [`exams/${exam.id}/title`]: title.trim() || exam.title, [`exams/${exam.id}/allowWithdraw`]: allowWithdraw, [`exams/${exam.id}/released`]: released, [`exams/${exam.id}/showAnswer`]: showAnswer, [`exams/${exam.id}/questions`]: questions.length ? questions : null, [`keys/${exam.id}`]: keyList.length ? keyList : null });
       dirty = false; exam.questions = questions; paintList(); toast('저장했습니다');
+      if (exam.status === 'closed') await republish(exam.id);
       const noKey = qs.filter((q) => q.type !== 'essay' && !hasKey(q, q.key)).map((q) => q.label);
       if (noKey.length) alertBox(`저장했습니다.\n\n정답이 아직 비어 있는 문항: ${noKey.join(', ')}\n정답이 없는 문항은 자동 채점되지 않습니다. (시험이 끝난 뒤에 입력해도 됩니다)`);
       return true;
@@ -587,15 +608,18 @@ async function editView(exam, body) {
       if (!res) throw null;
       const found = res.found;
       if (!found.some((f) => Object.keys(f.key).length)) throw new Error(`"${res.used}" 부분에서 이 시험 문항의 정답을 찾지 못했습니다. 다른 과목을 골라 다시 시도해 주세요.`);
-      let nKey = 0, nPts = 0;
+      let nKey = 0, nPts = 0, nEx = 0;
       for (const f of found) {
         const q = qs[f.i];
-        if (Object.keys(f.key).length) { q.key = { ...(q.key.strict ? { strict: true } : {}), ...f.key }; nKey++; }
+        if (Object.keys(f.key).length) { q.key = { ...(q.key.strict ? { strict: true } : {}), ...(q.key.ex ? { ex: q.key.ex } : {}), ...f.key }; nKey++; }
+        if (f.area) q.area = f.area;
+        if (f.element) q.element = f.element;
+        if (f.ex) { q.key.ex = f.ex; nEx++; }
         if (f.points != null) { q.points = f.points; nPts++; }
       }
       mark(); paintList();
       const miss = qs.filter((q) => q.type !== 'essay' && !hasKey(q, q.key)).map((q) => q.label);
-      await alertBox((res.used ? `정답지의 "${res.used}" 부분에서 ` : '') + `${qs.length}문항 중 ${nKey}문항의 정답을 채웠습니다.` + (nPts ? ` (배점 ${nPts}개 포함)` : '')
+      await alertBox((res.used ? `정답지의 "${res.used}" 부분에서 ` : '') + `${qs.length}문항 중 ${nKey}문항의 정답을 채웠습니다.` + (nPts ? ` (배점 ${nPts}개 포함)` : '') + (nEx ? `\n해설 ${nEx}개도 함께 가져왔습니다.` : '')
         + (miss.length ? `\n\n정답을 찾지 못한 문항: ${miss.join(', ')}` : '')
         + '\n\nAI가 잘못 읽었을 수 있으니 정답을 꼭 한 번 확인한 뒤 [저장]을 눌러 주세요.');
     } catch (e) { if (e) await alertBox(e.message || String(e)); }
@@ -623,6 +647,9 @@ async function editView(exam, body) {
     h('div', { class: 'card' },
       h('div', { class: 'row' }, h('label', null, '시험 이름'), h('input', { type: 'text', class: 'w240', value: title, oninput: (e) => { title = e.target.value; mark(); } }),
         h('label', null, h('input', { type: 'checkbox', checked: allowWithdraw, onchange: (e) => { allowWithdraw = e.target.checked; mark(); } }), ' 학생이 제출을 스스로 취소하고 고칠 수 있게 허용')),
+      h('div', { class: 'row', style: 'margin-top:8px' },
+        h('label', null, h('input', { type: 'checkbox', checked: released, onchange: (e) => { released = e.target.checked; mark(); } }), ' 채점이 끝나면 학생에게 점수와 틀린 문항 알려 주기 (정답은 숨김 · 되돌아보기)'),
+        h('label', null, h('input', { type: 'checkbox', checked: showAnswer, onchange: (e) => { showAnswer = e.target.checked; mark(); } }), ' 되돌아보기를 낸 뒤에는 정답도 보여 주기')),
       h('hr', { style: 'border:none;border-top:1px solid var(--line);margin:14px 0' }),
       h('div', { class: 'row' }, h('b', null, '1'), aiBtn, fileIn, h('span', { class: 'muted small' }, '문항 수와 유형을 읽어 답안지를 만듭니다')),
       h('div', { class: 'row', style: 'margin-top:10px' }, h('b', null, '2'), keyBtn, keyIn, h('span', { class: 'muted small' }, '위에서 만든 문항에 정답(과 배점)을 채웁니다')),
@@ -778,11 +805,12 @@ async function resultView(exam, body) {
       const auto = gradeStudent([q], [keys[i]], { q0: (r.sub.answers || {})[k] }, null).items[0].score;
       if (auto != null && auto === man[k]) delete man[k];
     });
-    try { await set(R(`manual/${exam.id}/${r.s.id}`), Object.keys(man).length ? man : null); manual[r.s.id] = man; paint(); toast('저장했습니다'); }
+    try { await set(R(`manual/${exam.id}/${r.s.id}`), Object.keys(man).length ? man : null); manual[r.s.id] = man; paint(); toast('저장했습니다'); republish(exam.id).catch(() => {}); }
     catch (e) { alertBox(errText(e)); }
   }
   put(body, out);
   paint();
+  republish(exam.id).catch(() => {});
 }
 
 // ── 학생 명단 ──
@@ -881,4 +909,195 @@ async function settingsTab() {
         try { await set(R('private/ai'), { provider: prov.value, key: key.value.trim(), model: model.value.trim() }); toast('저장했습니다'); } catch (e) { alertBox(errText(e)); }
       }
     }, '저장')));
+}
+
+// ═════════════════════════ 결과 공개 · 되돌아보기 ═════════════════════════
+const isWrong = (it) => (it.score != null && it.score < it.pts) || (it.pts === 0 && it.auto === false);
+
+// 채점 결과(점수·틀린 문항 표시)와 해설을 학생이 볼 수 있는 곳에 올림. 정답 자체는 올리지 않음(showAnswer 일 때만)
+async function republish(examId) {
+  const raw = await val(`exams/${examId}`);
+  if (!raw) return;
+  if (raw.status !== 'closed' || !raw.released) { await update(R('/'), { [`results/${examId}`]: null, [`explain/${examId}`]: null }); return; }
+  const qs = toList(raw.questions);
+  const [subsObj, keyRaw, manObj] = await Promise.all([val(`subs/${examId}`), val(`keys/${examId}`), val(`manual/${examId}`)]);
+  const keys = toList(keyRaw, qs.length), full = totalPoints(qs), results = {}, explain = {};
+  for (const [sid, sub] of Object.entries(subsObj || {})) {
+    const g = gradeStudent(qs, keys, sub.answers, (manObj || {})[sid]);
+    results[sid] = { total: g.total, full, pending: g.pending, items: g.items.map((it) => ({ p: it.pts, s: it.score == null ? -1 : it.score, w: isWrong(it) ? 1 : 0 })) };
+  }
+  qs.forEach((q, i) => {
+    const k = keys[i] || {}, e = {};
+    if (k.ex) e.ex = k.ex;
+    if (raw.showAnswer) { const a = fmtKey(q, k); if (a) e.a = a; }
+    if (Object.keys(e).length) explain['q' + i] = e;
+  });
+  await update(R('/'), { [`results/${examId}`]: Object.keys(results).length ? results : null, [`explain/${examId}`]: Object.keys(explain).length ? explain : null, [`exams/${examId}/publishedAt`]: Date.now() });
+}
+
+// 영역별 성취 (내용 영역이 입력된 문항만)
+function areaStats(qs, items) {
+  const m = new Map();
+  qs.forEach((q, i) => {
+    const it = items[i];
+    if (!q.area || !it || it.s < 0 || !(it.p > 0)) return;
+    const a = m.get(q.area) || { got: 0, full: 0, wrong: [] };
+    a.got += it.s; a.full += it.p; if (it.w) a.wrong.push(q.label);
+    m.set(q.area, a);
+  });
+  return [...m.entries()].map(([area, a]) => ({ area, ...a, pct: Math.round((a.got / a.full) * 100) }));
+}
+
+// ── 학생: 결과 보기 → 틀린 이유 쓰기 → 피드백 ──
+async function studentResult(me, exam) {
+  clearListeners();
+  const base = `${exam.id}/${me.id}`;
+  let res, sub, refl;
+  try { [res, sub, refl] = await Promise.all([val('results/' + base), val('subs/' + base), val('reflect/' + base)]); }
+  catch (e) { await alertBox('결과를 불러오지 못했습니다. 시험을 본 기기에서 열어 주세요.'); return studentExamList(me); }
+  if (!res) { await alertBox('아직 결과가 준비되지 않았습니다.'); return studentExamList(me); }
+  const qs = exam.questions, items = toList(res.items, qs.length).map((it) => it || { p: 0, s: -1, w: 0 });
+  const wrong = items.map((it, i) => (it.w ? i : -1)).filter((i) => i >= 0);
+  const notes = { ...((refl && refl.notes) || {}) };
+  let submitted = !!(refl && refl.submitted), explain = null, fb = null, timer = null;
+  const stats = areaStats(qs, items);
+  const myAns = (i) => fmtAnswer(qs[i], ((sub && sub.answers) || {})['q' + i]) || '(답을 쓰지 않음)';
+  const tags = (q) => [q.area ? h('span', { class: 'badge' }, q.area) : null, q.element ? h('span', { class: 'badge' }, q.element) : null];
+  const saveDraft = () => set(R('reflect/' + base), { owner: user.uid, notes, submitted: false, at: serverTimestamp() }).catch(() => {});
+
+  function header() {
+    return [
+      h('div', { class: 'topbar' }, h('h1', null, exam.title), h('span', { class: 'spacer' }), h('span', { class: 'badge' }, me.label), h('button', { class: 'sm', onclick: () => studentExamList(me) }, '← 목록')),
+      h('div', { class: 'card' },
+        h('span', { class: 'stat' }, '내 점수 ', h('b', null, res.total), ` / ${res.full}점`),
+        h('span', { class: 'stat' }, '맞은 문항 ', h('b', null, items.filter((it) => it.s >= 0 && !it.w).length), ` / ${qs.length}`),
+        res.pending ? h('p', { class: 'muted small' }, `서술형 등 ${res.pending}문항은 선생님이 아직 채점 중이라 점수에 들어가지 않았습니다.`) : null,
+        h('div', { class: 'row', style: 'margin-top:10px;gap:6px' }, qs.map((q, i) => h('span', { class: 'badge ' + (items[i].s < 0 ? 'warn' : items[i].w ? 'bad' : 'open'), title: q.label }, `${q.label} ${items[i].s < 0 ? '…' : items[i].w ? '×' : '○'}`)))),
+      stats.length ? h('div', { class: 'card' }, h('h2', null, '영역별로 살펴보기'),
+        h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['내용 영역', '점수', '성취', '틀린 문항'].map((t, i) => h('th', { class: i === 0 ? 'l' : '' }, t)))),
+          h('tbody', null, stats.map((a) => h('tr', null, h('td', { class: 'l' }, a.area), h('td', null, `${Math.round(a.got * 100) / 100} / ${a.full}`), h('td', { class: a.pct >= 80 ? 'o' : a.pct >= 50 ? 'p' : 'x' }, a.pct + '%'), h('td', null, a.wrong.join(', ') || '-')))))),
+        stats.some((a) => a.pct < 60) ? h('p', { style: 'margin-top:10px' }, '조금 더 살펴보면 좋은 영역: ', h('b', null, stats.filter((a) => a.pct < 60).map((a) => a.area).join(', '))) : null) : null];
+  }
+
+  function renderForm() {
+    show(header(),
+      h('div', { class: 'card', style: 'border-color:var(--brand)' }, h('h2', null, '틀린 문항 되돌아보기'),
+        h('p', null, '정답은 아직 알려 주지 않아요. 시험지를 다시 보고 틀린 문항을 ', h('b', null, '다시 풀어 본 뒤'), ', 왜 틀렸는지 스스로 찾아 써 보세요.'),
+        h('p', { class: 'muted small' }, '예) 문제를 끝까지 읽지 않았다 / 분모를 통분하지 않고 더했다 / ○○의 뜻을 헷갈렸다 / 계산 실수를 했다. 모두 써서 내면 해설과 피드백을 볼 수 있습니다.')),
+      wrong.map((i) => h('div', { class: 'q', id: 'r' + i },
+        h('div', { class: 'qno' }, qs[i].label, h('small', null, `${items[i].s} / ${items[i].p}점`)),
+        h('div', { class: 'qbody' }, h('div', { class: 'row' }, tags(qs[i])), h('p', null, h('span', { class: 'muted' }, '내가 쓴 답: '), h('b', { style: 'white-space:pre-wrap' }, myAns(i))),
+          h('textarea', { rows: 3, value: notes['q' + i] || '', placeholder: '왜 틀렸을까요? 다시 풀어 보고 알게 된 점을 써 보세요.', 'aria-label': qs[i].label + '번 틀린 이유', oninput: (e) => { if (e.target.value.trim()) notes['q' + i] = e.target.value; else delete notes['q' + i]; clearTimeout(timer); timer = setTimeout(saveDraft, 1200); } })))),
+      h('div', { class: 'submitbar' }, h('button', { class: 'ok big', onclick: submit }, '되돌아보기 제출하고 피드백 보기')));
+  }
+  async function submit() {
+    const short = wrong.filter((i) => String(notes['q' + i] || '').trim().length < 5);
+    document.querySelectorAll('.q').forEach((el) => el.classList.toggle('missing', short.includes(+el.id.slice(1))));
+    if (short.length) { await alertBox(`틀린 이유를 조금 더 자세히 써 주세요: ${short.map((i) => qs[i].label).join(', ')}번`); document.getElementById('r' + short[0]).scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    if (!(await confirmBox('되돌아보기를 제출할까요?\n제출한 뒤에는 고칠 수 없습니다.', '제출하기', 'ok'))) return;
+    clearTimeout(timer);
+    try { await set(R('reflect/' + base), { owner: user.uid, notes, submitted: true, at: serverTimestamp() }); }
+    catch (e) { await alertBox('제출하지 못했습니다. 인터넷 연결을 확인하고 다시 눌러 주세요.'); return; }
+    submitted = true; window.scrollTo(0, 0); openFeedback();
+  }
+  async function openFeedback() {
+    try { await set(R(`unlock/${exam.id}/${user.uid}`), me.id); explain = (await val(`explain/${exam.id}`)) || {}; } catch (e) { explain = {}; }
+    renderFeedback();
+    listen('fb/' + base, (v) => { fb = v; renderFeedback(); });
+  }
+  function renderFeedback() {
+    const hasAny = wrong.some((i) => explain['q' + i]) || fb;
+    show(header(),
+      fb && fb.overall ? h('div', { class: 'card', style: 'border-color:var(--ok)' }, h('h2', null, '선생님 피드백'), h('p', { style: 'white-space:pre-wrap' }, fb.overall)) : null,
+      h('div', { class: 'card' }, h('h2', null, '되돌아보기 결과'), h('p', { class: 'muted small' }, hasAny ? '내가 쓴 이유와 해설·피드백을 비교해 보세요.' : '되돌아보기를 제출했습니다. 선생님이 피드백을 준비하면 여기에 나타납니다.')),
+      wrong.map((i) => {
+        const e = explain['q' + i] || {}, c = fb && fb.items && fb.items['q' + i];
+        return h('div', { class: 'q' }, h('div', { class: 'qno' }, qs[i].label, h('small', null, `${items[i].s} / ${items[i].p}점`)),
+          h('div', { class: 'qbody' }, h('div', { class: 'row' }, tags(qs[i])),
+            h('p', null, h('span', { class: 'muted' }, '내가 쓴 답: '), h('b', { style: 'white-space:pre-wrap' }, myAns(i))),
+            h('p', { style: 'white-space:pre-wrap' }, h('span', { class: 'muted' }, '내가 찾은 이유: '), notes['q' + i] || ''),
+            e.a ? h('p', null, h('span', { class: 'muted' }, '정답: '), h('b', null, e.a)) : null,
+            e.ex ? h('p', { style: 'white-space:pre-wrap;background:var(--soft);padding:10px 12px;border-radius:10px' }, h('b', null, '해설  '), e.ex) : null,
+            c ? h('p', { style: 'white-space:pre-wrap;background:#e9f7ef;padding:10px 12px;border-radius:10px' }, h('b', null, '피드백  '), c) : null));
+      }));
+  }
+
+  if (!wrong.length) show(header(), h('div', { class: 'card center' }, h('h2', null, res.pending ? '채점된 문항은 모두 맞았어요!' : '모든 문항을 맞았어요! 🎉'), h('p', { class: 'muted' }, '틀린 문항이 없어 되돌아보기는 쓰지 않아도 됩니다.')));
+  else if (submitted) openFeedback();
+  else renderForm();
+}
+
+// ── 교사: 되돌아보기 모아 보기 + AI 맞춤 피드백 ──
+async function reflectView(exam, body) {
+  if (exam.status !== 'closed' || !exam.released) {
+    put(body, h('div', { class: 'card' }, h('p', null, exam.status !== 'closed' ? '시험을 마무리하면 학생들이 쓴 되돌아보기가 이곳에 모입니다.' : '이 시험은 학생에게 결과를 공개하지 않도록 설정되어 있습니다. [문항·정답]에서 "채점이 끝나면 학생에게 점수와 틀린 문항 알려 주기"를 켜고 저장하세요.')));
+    return;
+  }
+  const [stuObj, subsObj, keyRaw, manObj] = await Promise.all([val('students'), val(`subs/${exam.id}`), val(`keys/${exam.id}`), val(`manual/${exam.id}`)]);
+  const students = await loadStudents(stuObj), qs = exam.questions, keys = toList(keyRaw, qs.length), subs = subsObj || {};
+  const rows = students.filter((s) => subs[s.id]).map((s) => { const g = gradeStudent(qs, keys, subs[s.id].answers, (manObj || {})[s.id]); return { s, g, wrong: g.items.map((it, i) => (isWrong(it) ? i : -1)).filter((i) => i >= 0) }; });
+  let refl = {}, fbAll = {}, busy = false;
+  const out = h('div');
+  const done = (r) => !!(refl[r.s.id] && refl[r.s.id].submitted);
+
+  async function runAI(targets) {
+    if (busy || !targets.length) return;
+    busy = true; paint();
+    try {
+      const cfg = await val('private/ai');
+      const qInfo = qs.map((q, i) => ({ i, label: q.label, type: TYPES[q.type], area: q.area || null, element: q.element || null, answer: fmtKey(q, keys[i]) || null, explanation: (keys[i] || {}).ex || null }));
+      for (let at = 0; at < targets.length; at += 6) {
+        const chunk = targets.slice(at, at + 6);
+        const result = await generateFeedback(cfg, {
+          title: exam.title, showAnswer: !!exam.showAnswer, questions: qInfo,
+          students: chunk.map((r, n) => ({ s: n, wrong: r.wrong.map((i) => ({ i, answer: fmtAnswer(qs[i], (subs[r.s.id].answers || {})['q' + i]) || '(무응답)', reason: (refl[r.s.id].notes || {})['q' + i] || '' })) }))
+        });
+        const upd = {};
+        chunk.forEach((r, n) => { const f = result[n]; if (f) upd[`fb/${exam.id}/${r.s.id}`] = { overall: f.overall, items: Object.keys(f.items).length ? f.items : null, by: 'ai', at: Date.now() }; });
+        if (Object.keys(upd).length) await update(R('/'), upd);
+      }
+      toast('피드백을 만들어 학생 화면에 보냈습니다');
+    } catch (e) { await alertBox(e.message || String(e)); }
+    busy = false; paint();
+  }
+  async function detail(r) {
+    const rf = refl[r.s.id] || {}, f = fbAll[r.s.id] || {};
+    const overall = h('textarea', { rows: 4, value: f.overall || '', placeholder: '이 학생에게 줄 전체 피드백' });
+    const inputs = {};
+    const ok = await dialog(h('div', null, h('h2', null, r.s.label), h('p', { class: 'muted small' }, '피드백을 직접 쓰거나 AI가 쓴 글을 고칠 수 있습니다. 저장하면 학생 화면에 바로 보입니다.'),
+      h('p', null, h('label', null, '전체 피드백'), overall),
+      r.wrong.map((i) => { inputs[i] = h('textarea', { rows: 2, value: (f.items || {})['q' + i] || '', placeholder: '이 문항에 대한 피드백' });
+        return h('div', { class: 'qedit' }, h('b', null, qs[i].label + '번 '), h('span', { class: 'muted small' }, [qs[i].area, qs[i].element].filter(Boolean).join(' · ')),
+          h('p', { class: 'small' }, h('span', { class: 'muted' }, '학생 답: '), fmtAnswer(qs[i], (subs[r.s.id].answers || {})['q' + i]) || '(무응답)', h('span', { class: 'muted' }, '  /  정답: '), fmtKey(qs[i], keys[i]) || '-'),
+          h('p', { class: 'small', style: 'white-space:pre-wrap' }, h('span', { class: 'muted' }, '학생이 쓴 이유: '), (rf.notes || {})['q' + i] || h('span', { class: 'muted' }, '(아직 안 씀)')), inputs[i]); })),
+      [{ label: '닫기', value: false }, { label: '피드백 저장', value: true, class: 'primary' }]);
+    if (!ok) return;
+    const itemsOut = {};
+    r.wrong.forEach((i) => { const v = inputs[i].value.trim(); if (v) itemsOut['q' + i] = v; });
+    const v = overall.value.trim();
+    try { await set(R(`fb/${exam.id}/${r.s.id}`), v || Object.keys(itemsOut).length ? { overall: v, items: Object.keys(itemsOut).length ? itemsOut : null, by: 'teacher', at: Date.now() } : null); toast('저장했습니다'); }
+    catch (e) { alertBox(errText(e)); }
+  }
+  function paint() {
+    const ready = rows.filter((r) => r.wrong.length && done(r));
+    const todo = ready.filter((r) => !fbAll[r.s.id]);
+    put(out,
+      h('div', { class: 'card row' },
+        h('span', { class: 'stat' }, h('b', null, ready.length), ` / ${rows.filter((r) => r.wrong.length).length}명 되돌아보기 제출`),
+        h('span', { class: 'stat' }, h('b', null, ready.length - todo.length), '명 피드백 완료'), h('span', { class: 'spacer' }),
+        h('button', { class: 'primary', disabled: busy || !todo.length, onclick: () => runAI(todo) }, busy ? 'AI가 피드백을 쓰는 중…' : `AI 맞춤 피드백 만들기 (${todo.length}명)`),
+        ready.length > todo.length ? h('button', { disabled: busy, onclick: async () => { if (await confirmBox('이미 만든 피드백도 지우고 모두 다시 만들까요?\n직접 고친 내용도 새로 쓰입니다.', '모두 다시 만들기')) runAI(ready); } }, '모두 다시 만들기') : null),
+      h('div', { class: 'tablewrap' }, h('table', null,
+        h('thead', null, h('tr', null, ['번호', '이름', '점수', '틀린 문항', '되돌아보기', '피드백'].map((t, i) => h('th', { class: i === 1 || i === 3 ? 'l' : '' }, t)))),
+        h('tbody', null, rows.length ? rows.map((r) => h('tr', { class: 'clickable', onclick: () => detail(r) }, h('td', null, r.s.no), h('td', { class: 'l' }, r.s.name), h('td', null, r.g.total),
+          h('td', { class: 'l' }, r.wrong.map((i) => qs[i].label).join(', ') || '없음'),
+          h('td', null, !r.wrong.length ? '-' : done(r) ? h('span', { class: 'badge open' }, '제출') : refl[r.s.id] ? h('span', { class: 'badge warn' }, '쓰는 중') : h('span', { class: 'badge' }, '아직')),
+          h('td', null, fbAll[r.s.id] ? h('span', { class: 'badge open' }, fbAll[r.s.id].by === 'ai' ? 'AI 작성' : '직접 작성') : '-')))
+          : h('tr', null, h('td', { colspan: 6, class: 'muted' }, '응시한 학생이 없습니다.'))))),
+      h('p', { class: 'muted small' }, '학생 줄을 누르면 학생이 쓴 틀린 이유를 읽고 피드백을 직접 쓰거나 고칠 수 있습니다. AI에게는 학생 이름을 보내지 않고, 문항 정보·해설·학생의 답과 학생이 쓴 이유만 보냅니다. AI 피드백은 틀릴 수 있으니 한 번 훑어봐 주세요.'));
+  }
+  put(body, out); paint();
+  republish(exam.id).catch(() => {});
+  listen(`reflect/${exam.id}`, (v) => { refl = v || {}; paint(); });
+  listen(`fb/${exam.id}`, (v) => { fbAll = v || {}; paint(); });
 }
