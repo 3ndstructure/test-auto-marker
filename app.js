@@ -11,7 +11,7 @@ import {
   TYPES, ESSAY_SIZES, ESSAY_ROWS, CIRCLED, toList, isEmpty, hasKey, gradeStudent,
   fmtAnswer, fmtKey, totalPoints
 } from './grading.js';
-import { analyzeExam } from './ai.js';
+import { analyzeExam, analyzeAnswerKey } from './ai.js';
 
 // ───────────────────────── 공통 도구 ─────────────────────────
 const $app = document.getElementById('app');
@@ -554,6 +554,32 @@ async function editView(exam, body) {
     } catch (e) { await alertBox(e.message || String(e)); }
     aiBtn.disabled = false; aiBtn.textContent = '📄 시험지 올려서 자동으로 만들기';
   });
+  // 정답지 분석: 지금 있는 문항에 정답만 채움
+  const keyIn = h('input', { type: 'file', accept: 'application/pdf,image/png,image/jpeg,image/webp', multiple: true, style: 'display:none' });
+  const keyBtn = h('button', { class: 'primary', onclick: () => { if (!qs.length) { alertBox('먼저 문항을 만든 뒤에 정답지를 올려 주세요.\n(시험지를 올리거나, 문항 수를 넣어 직접 만들 수 있습니다)'); return; } keyIn.click(); } }, '✅ 정답지 올려서 정답 채우기');
+  keyIn.addEventListener('change', async () => {
+    const files = [...keyIn.files]; keyIn.value = '';
+    if (!files.length) return;
+    const had = qs.filter((q) => hasKey(q, q.key) || (q.type === 'essay' && q.key.model)).length;
+    if (had && !(await confirmBox(`이미 정답이 입력된 문항이 ${had}개 있습니다.\n정답지에서 찾은 문항은 새 정답으로 바뀝니다. 계속할까요?`, '계속'))) return;
+    keyBtn.disabled = true; keyBtn.textContent = 'AI가 정답지를 읽는 중… (최대 1~2분)';
+    try {
+      const cfg = await val('private/ai');
+      const found = await analyzeAnswerKey(cfg, files, qs);
+      let nKey = 0, nPts = 0;
+      for (const f of found) {
+        const q = qs[f.i];
+        if (Object.keys(f.key).length) { q.key = { ...(q.key.strict ? { strict: true } : {}), ...f.key }; nKey++; }
+        if (f.points != null) { q.points = f.points; nPts++; }
+      }
+      mark(); paintList();
+      const miss = qs.filter((q) => q.type !== 'essay' && !hasKey(q, q.key)).map((q) => q.label);
+      await alertBox(`${qs.length}문항 중 ${nKey}문항의 정답을 채웠습니다.` + (nPts ? ` (배점 ${nPts}개 포함)` : '')
+        + (miss.length ? `\n\n정답을 찾지 못한 문항: ${miss.join(', ')}` : '')
+        + '\n\nAI가 잘못 읽었을 수 있으니 정답을 꼭 한 번 확인한 뒤 [저장]을 눌러 주세요.');
+    } catch (e) { await alertBox(e.message || String(e)); }
+    keyBtn.disabled = false; keyBtn.textContent = '✅ 정답지 올려서 정답 채우기';
+  });
   const nIn = h('input', { type: 'number', class: 'w80', min: 1, max: 100, placeholder: '20' });
   const bulk = async () => {
     const n = Math.min(100, parseInt(nIn.value, 10) || 0);
@@ -577,7 +603,9 @@ async function editView(exam, body) {
       h('div', { class: 'row' }, h('label', null, '시험 이름'), h('input', { type: 'text', class: 'w240', value: title, oninput: (e) => { title = e.target.value; mark(); } }),
         h('label', null, h('input', { type: 'checkbox', checked: allowWithdraw, onchange: (e) => { allowWithdraw = e.target.checked; mark(); } }), ' 학생이 제출을 스스로 취소하고 고칠 수 있게 허용')),
       h('hr', { style: 'border:none;border-top:1px solid var(--line);margin:14px 0' }),
-      h('div', { class: 'row' }, aiBtn, fileIn, h('span', { class: 'muted small' }, 'PDF 또는 사진 · 한글(HWP)은 PDF로 저장해서 올리세요')),
+      h('div', { class: 'row' }, h('b', null, '1'), aiBtn, fileIn, h('span', { class: 'muted small' }, '문항 수와 유형을 읽어 답안지를 만듭니다')),
+      h('div', { class: 'row', style: 'margin-top:10px' }, h('b', null, '2'), keyBtn, keyIn, h('span', { class: 'muted small' }, '위에서 만든 문항에 정답(과 배점)을 채웁니다')),
+      h('p', { class: 'muted small' }, 'PDF 또는 사진 · 한글(HWP)은 PDF로 저장해서 올리세요 · 시험지와 정답지가 한 파일이면 1번만 올려도 정답까지 채워집니다'),
       h('div', { class: 'row', style: 'margin-top:10px' }, h('span', null, '또는 직접:'), nIn, h('span', null, '문항'), h('button', { onclick: bulk }, '객관식으로 한꺼번에 만들기'), h('button', { onclick: spread }, '배점을 100점 만점으로 고르게'))),
     listEl,
     h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { onclick: () => { qs.push(newQ(qs.length ? qs[qs.length - 1].type : 'choice')); mark(); paintList(); } }, '+ 문항 추가'), h('span', { class: 'spacer' }), sumEl, h('button', { class: 'primary big', onclick: save }, '저장'),

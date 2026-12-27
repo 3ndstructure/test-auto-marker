@@ -49,11 +49,11 @@ async function httpError(res, who) {
   return new Error(`${who} 요청 실패 (${res.status}). ${msg}`);
 }
 
-async function callClaude(cfg, parts) {
+async function callClaude(cfg, parts, prompt) {
   const content = parts.map((p) => p.mime === 'application/pdf'
     ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: p.data } }
     : { type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } });
-  content.push({ type: 'text', text: PROMPT });
+  content.push({ type: 'text', text: prompt });
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -87,10 +87,10 @@ async function pickGeminiModel(key) {
   throw new Error('이 키로 사용할 수 있는 Gemini 모델을 찾지 못했습니다.');
 }
 
-async function callGemini(cfg, parts) {
+async function callGemini(cfg, parts, prompt) {
   const model = cfg.model || await pickGeminiModel(cfg.key);
   const body = {
-    contents: [{ role: 'user', parts: [...parts.map((p) => ({ inline_data: { mime_type: p.mime, data: p.data } })), { text: PROMPT }] }],
+    contents: [{ role: 'user', parts: [...parts.map((p) => ({ inline_data: { mime_type: p.mime, data: p.data } })), { text: prompt }] }],
     generationConfig: { responseMimeType: 'application/json' }
   };
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
@@ -108,37 +108,52 @@ async function callGemini(cfg, parts) {
 
 const ALLOWED = ['choice', 'ox', 'short', 'number', 'fraction', 'blanks', 'essay'];
 
+// AI가 준 정답(answer)을 문항 유형에 맞는 정답 형식으로 바꿈. 쓸 수 없는 값이면 빈 객체
+export function keyFromAnswer(q, answer) {
+  const key = {};
+  if (answer == null || answer === '') return key;
+  const t = q.type;
+  if (t === 'choice') {
+    const arr = (Array.isArray(answer) ? answer : [answer]).map((x) => { const i = CIRCLED_ALL.indexOf(String(x).trim()); return i >= 0 ? i + 1 : parseInt(x, 10); })
+      .filter((n) => n >= 1 && n <= (q.choices || 5));
+    const uniq = [...new Set(arr)].sort((x, y) => x - y);
+    if (uniq.length) key.a = q.multi ? uniq : uniq.slice(0, 1);
+  } else if (t === 'ox') {
+    const v = String(answer).trim().toUpperCase().replace('○', 'O').replace('×', 'X');
+    if (v === 'O' || v === 'X') key.a = v;
+  } else if (t === 'fraction') {
+    if (typeof answer === 'object' && !Array.isArray(answer)) key.a = { w: String(answer.w == null ? '' : answer.w), n: String(answer.n == null ? '' : answer.n), d: String(answer.d == null ? '' : answer.d) };
+    else {
+      const m = String(answer).trim().match(/^(?:(-?\d+)\s+)?(-?\d+)\s*\/\s*(\d+)$/);
+      if (m) key.a = { w: m[1] || '', n: m[2], d: m[3] };
+      else if (/^-?\d+$/.test(String(answer).trim())) key.a = { w: String(answer).trim(), n: '', d: '' };
+    }
+    if (key.a && !key.a.w && !key.a.n && !key.a.d) delete key.a;
+  } else if (t === 'blanks') {
+    if (Array.isArray(answer)) { const n = q.blanks || 2; key.a = Array.from({ length: n }, (_, i) => String(answer[i] == null ? '' : answer[i])); }
+  } else if (t === 'essay') {
+    if (typeof answer === 'string') key.model = answer;
+  } else if (typeof answer !== 'object') key.a = String(answer);
+  return key;
+}
+const CIRCLED_ALL = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
+
 // AI 응답을 앱의 문항 형식으로 정리 (이상한 값은 안전한 기본값으로)
 export function normalizeAnalysis(raw) {
   const list = Array.isArray(raw.questions) ? raw.questions : [];
   const questions = list.map((r, i) => {
     const type = ALLOWED.includes(r.type) ? r.type : 'short';
     const q = { label: String(r.label == null || r.label === '' ? i + 1 : r.label).slice(0, 20), type, points: Number(r.points) > 0 ? Number(r.points) : 1 };
-    const key = {};
-    if (type === 'choice') {
-      q.choices = Math.min(10, Math.max(2, parseInt(r.choices, 10) || 5));
-      q.multi = !!r.multi;
-      if (Array.isArray(r.answer)) key.a = r.answer.map(Number).filter((n) => n >= 1 && n <= q.choices);
-    } else if (type === 'ox') {
-      if (r.answer === 'O' || r.answer === 'X') key.a = r.answer;
-    } else if (type === 'fraction') {
-      if (r.answer && typeof r.answer === 'object') key.a = { w: String(r.answer.w || ''), n: String(r.answer.n || ''), d: String(r.answer.d || '') };
-    } else if (type === 'blanks') {
-      q.blanks = Math.min(10, Math.max(2, parseInt(r.blanks, 10) || 2));
-      if (Array.isArray(r.answer)) key.a = r.answer.slice(0, q.blanks).map((x) => String(x == null ? '' : x));
-    } else if (type === 'essay') {
-      q.size = ['S', 'M', 'L'].includes(r.size) ? r.size : 'M';
-      if (typeof r.answer === 'string') key.model = r.answer;
-    } else {
-      if (type === 'number' && r.unit) q.unit = String(r.unit).slice(0, 10);
-      if (r.answer != null && typeof r.answer !== 'object') key.a = String(r.answer);
-    }
-    return { ...q, key };
+    if (type === 'choice') { q.choices = Math.min(10, Math.max(2, parseInt(r.choices, 10) || 5)); q.multi = !!r.multi; }
+    else if (type === 'blanks') q.blanks = Math.min(10, Math.max(2, parseInt(r.blanks, 10) || 2));
+    else if (type === 'essay') q.size = ['S', 'M', 'L'].includes(r.size) ? r.size : 'M';
+    else if (type === 'number' && r.unit) q.unit = String(r.unit).slice(0, 10);
+    return { ...q, key: keyFromAnswer(q, r.answer) };
   });
   return { title: typeof raw.title === 'string' ? raw.title.slice(0, 60) : '', questions };
 }
 
-export async function analyzeExam(cfg, files) {
+async function readFiles(cfg, files) {
   if (!cfg || !cfg.key) throw new Error('AI 키가 없습니다. "설정" 탭에서 먼저 키를 등록해 주세요.');
   const parts = [];
   let bytes = 0;
@@ -151,8 +166,52 @@ export async function analyzeExam(cfg, files) {
     parts.push({ mime, data: await fileToBase64(f) });
   }
   if (bytes > 14 * 1024 * 1024) throw new Error('파일이 너무 큽니다(합계 14MB 이하). 쪽수를 나누거나 사진 크기를 줄여 주세요.');
-  const text = cfg.provider === 'claude' ? await callClaude(cfg, parts) : await callGemini(cfg, parts);
-  const out = normalizeAnalysis(extractJson(text));
+  return parts;
+}
+const ask = (cfg, parts, prompt) => (cfg.provider === 'claude' ? callClaude(cfg, parts, prompt) : callGemini(cfg, parts, prompt));
+
+export async function analyzeExam(cfg, files) {
+  const parts = await readFiles(cfg, files);
+  const out = normalizeAnalysis(extractJson(await ask(cfg, parts, PROMPT)));
   if (!out.questions.length) throw new Error('시험지에서 문항을 찾지 못했습니다. 파일이 선명한지 확인해 주세요.');
+  return out;
+}
+
+const KEY_PROMPT = (qs) => `당신은 한국 학교 시험의 "정답지(정답표·모범답안)"를 읽어 온라인 답안지의 정답 칸을 채우는 도우미입니다.
+첨부한 파일은 정답지입니다. 아래는 이미 만들어 둔 답안지의 문항 목록입니다(i 는 문항 순서 번호).
+
+${JSON.stringify(qs)}
+
+각 문항의 정답을 정답지에서 찾아, 문항의 type 에 맞는 형식으로 적어 주세요.
+- choice → 정답 번호의 숫자 배열. 예: [3], 복수 정답이면 [2,4]
+- ox → "O" 또는 "X"
+- number, short → 문자열. 인정되는 답이 여러 개면 "서울|서울특별시" 처럼 | 로 구분
+- fraction → {"w":"대분수의 자연수 부분(없으면 빈 문자열)","n":"분자","d":"분모"}
+- blanks → 칸 순서대로 문자열 배열 (칸 수는 blanks 값)
+- essay → 모범 답안이나 채점 기준을 문자열로
+
+규칙:
+- 정답지에 적혀 있는 것만 옮깁니다. 정답지에서 찾을 수 없는 문항은 answer 를 null 로 두고, 직접 풀어서 추측하지 마세요.
+- 정답지에 문항별 배점이 적혀 있으면 points 에 숫자로, 없으면 null.
+- 문항 목록의 모든 문항에 대해 i 를 그대로 써서 하나씩 답합니다.
+
+아래 JSON 한 개만 출력하세요. 설명이나 코드블록 표시는 쓰지 않습니다.
+{"answers":[{"i":0,"answer":[3],"points":null}]}`;
+
+// 정답지 파일을 읽어 문항별 정답을 돌려줌: [{ i, key, points }] (정답을 찾은 문항만)
+export async function analyzeAnswerKey(cfg, files, questions) {
+  if (!questions.length) throw new Error('먼저 문항을 만든 뒤에 정답지를 올려 주세요.');
+  const parts = await readFiles(cfg, files);
+  const brief = questions.map((q, i) => ({ i, label: q.label, type: q.type, ...(q.type === 'choice' ? { choices: q.choices || 5, multi: !!q.multi } : {}), ...(q.type === 'blanks' ? { blanks: q.blanks || 2 } : {}) }));
+  const raw = extractJson(await ask(cfg, parts, KEY_PROMPT(brief)));
+  const out = [];
+  for (const r of Array.isArray(raw.answers) ? raw.answers : []) {
+    const i = parseInt(r.i, 10);
+    if (!(i >= 0 && i < questions.length) || out.some((o) => o.i === i)) continue;
+    const key = keyFromAnswer(questions[i], r.answer);
+    const points = Number(r.points) > 0 ? Number(r.points) : null;
+    if (Object.keys(key).length || points != null) out.push({ i, key, points });
+  }
+  if (!out.some((o) => Object.keys(o.key).length)) throw new Error('정답지에서 정답을 찾지 못했습니다. 파일이 선명한지, 정답지가 맞는지 확인해 주세요.');
   return out;
 }
