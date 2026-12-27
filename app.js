@@ -865,7 +865,6 @@ async function studentsTab(rekey) {
   const rows = students.map((s) => ({ id: s.id, no: String(s.no), name: rekey || !s.named ? '' : s.name, pin: pins[s.id] || '' }));
   const removed = [];
   const tbody = h('tbody'), countEl = h('span', { class: 'muted' });
-  let showPins = false;
   const nextNo = () => rows.reduce((m, r) => Math.max(m, parseInt(r.no, 10) || 0), 0) + 1;
   const randPin = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, '0');
   const sortRows = () => rows.sort((x, y) => (parseInt(x.no, 10) || 1e9) - (parseInt(y.no, 10) || 1e9));
@@ -873,7 +872,11 @@ async function studentsTab(rekey) {
     tbody.replaceChildren(...rows.map((r) => h('tr', null,
       h('td', null, h('input', { type: 'number', class: 'w80', min: 1, value: r.no, 'aria-label': '번호', oninput: (e) => { r.no = e.target.value.trim(); } })),
       h('td', { class: 'l' }, h('input', { type: 'text', class: 'w240', value: r.name, placeholder: rekey && r.id ? `${r.no}번 학생 이름` : '이름', 'aria-label': '이름', oninput: (e) => { r.name = e.target.value; } })),
-      h('td', { class: 'l' }, h('input', { type: showPins ? 'text' : 'password', class: 'w120', value: r.pin, placeholder: '없음', autocomplete: 'off', maxlength: 12, 'aria-label': '비밀번호', oninput: (e) => { r.pin = e.target.value.trim(); } })),
+      h('td', { class: 'l' }, (() => {
+        const inp = h('input', { type: r.show ? 'text' : 'password', class: 'w120', value: r.pin, placeholder: '없음', autocomplete: 'off', maxlength: 12, 'aria-label': '비밀번호', oninput: (e) => { r.pin = e.target.value.trim(); } });
+        const btn = h('button', { class: 'sm noprint', style: 'margin-left:6px', 'aria-label': `${r.no}번 비밀번호 보기/숨기기`, onclick: () => { r.show = !r.show; inp.type = r.show ? 'text' : 'password'; btn.textContent = r.show ? '숨기기' : '보기'; } }, r.show ? '숨기기' : '보기');
+        return [inp, btn];
+      })()),
       h('td', { class: 'noprint' }, h('button', { class: 'sm danger', onclick: () => { if (r.id) removed.push(r.id); rows.splice(rows.indexOf(r), 1); paintRows(); } }, '삭제')))));
     if (!rows.length) tbody.replaceChildren(h('tr', null, h('td', { colspan: 4, class: 'muted' }, '아직 학생이 없습니다. 아래에서 추가해 주세요.')));
     countEl.textContent = `${rows.length}명`;
@@ -912,18 +915,33 @@ async function studentsTab(rekey) {
     h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: async () => { try { await navigator.clipboard.writeText(studentLink()); toast('주소를 복사했습니다'); } catch (e) { toast('주소 칸을 눌러 직접 복사해 주세요'); } } }, '주소 복사')),
     h('p', { class: 'small' }, '학생 태블릿에는 ', h('b', null, '이 주소'), '로 바로가기를 만들어 주세요. 주소 끝의 #k=… 부분이 이름을 푸는 열쇠입니다.'),
     h('p', { class: 'muted small' }, 'Firebase에는 이름 대신 암호문만 저장되고, 열쇠는 이 주소와 각 기기의 브라우저에만 있습니다. 이 주소를 메모장·수업 자료 등에 따로 적어 두세요. 잃어버리면 이름을 다시 입력해야 합니다(번호와 시험 기록은 유지). 열쇠 없이 들어온 기기에는 "1번, 2번…"처럼 번호만 보입니다.')) : null;
-  const pinType = () => tbody.querySelectorAll('input[aria-label="비밀번호"]').forEach((el) => { el.type = showPins ? 'text' : 'password'; });
-  teacherShell(linkBox, h('div', { class: 'card' },
+  // 비밀번호 표 인쇄: 학생마다 한 칸씩, 되도록 A4 한 장에 들어가도록 칸 크기를 맞춤 (칸대로 잘라 나눠 줄 수 있음)
+  const sheet = h('div', { class: 'pinsheet' });
+  const printPins = () => {
+    const list = rows.filter((r) => r.pin).slice().sort((x, y) => (parseInt(x.no, 10) || 1e9) - (parseInt(y.no, 10) || 1e9));
+    if (!list.length) { alertBox('비밀번호가 있는 학생이 없습니다. 먼저 비밀번호를 만들어 주세요.'); return; }
+    const colsN = list.length > 60 ? 5 : list.length > 36 ? 4 : 3;
+    const rowsN = Math.ceil(list.length / colsN);
+    const hmm = Math.max(9, Math.min(24, Math.floor(255 / rowsN)));
+    sheet.style.gridTemplateColumns = `repeat(${colsN}, 1fr)`;
+    sheet.style.gridAutoRows = hmm + 'mm';
+    sheet.style.fontSize = (hmm >= 18 ? 12 : hmm >= 13 ? 10 : 8) + 'pt';
+    sheet.replaceChildren(...list.map((r) => h('div', { class: 'pincell' }, h('span', null, `${r.no}번 ${r.name.trim()}`), h('b', null, r.pin))));
+    document.body.classList.add('print-pins');
+    window.addEventListener('afterprint', () => document.body.classList.remove('print-pins'), { once: true });
+    window.print();
+  };
+  teacherShell(linkBox, sheet, h('div', { class: 'card' },
     h('h2', null, rekey ? '학생 명단 — 이름 다시 입력' : '학생 명단'),
     rekey ? h('p', { style: 'color:var(--warn)' }, '번호마다 학생 이름을 다시 적은 뒤 저장하세요.') : null,
     h('p', { class: 'muted small noprint' }, '번호는 자유롭게 정할 수 있습니다(빈 번호가 있어도 됩니다). 번호나 이름을 고쳐도 그 학생의 시험 기록은 그대로 이어집니다. 이름은 암호로 바뀌어 저장됩니다.'),
     h('div', { class: 'row noprint', style: 'margin-bottom:8px' },
-      h('button', { onclick: () => { let n = 0; rows.forEach((r) => { if (!r.pin) { r.pin = randPin(); n++; } }); showPins = true; paintRows(); toast(n ? `${n}명의 비밀번호를 만들었습니다. [명단 저장]을 눌러야 적용됩니다.` : '비밀번호가 없는 학생이 없습니다'); } }, '비밀번호 자동으로 만들기'),
-      h('button', { onclick: () => { showPins = !showPins; pinType(); } }, '비밀번호 보기/숨기기'),
-      h('button', { onclick: () => { showPins = true; pinType(); window.print(); } }, '비밀번호 표 인쇄'),
+      h('button', { onclick: () => { let n = 0; rows.forEach((r) => { if (!r.pin) { r.pin = randPin(); r.show = true; n++; } }); paintRows(); toast(n ? `${n}명의 비밀번호를 만들었습니다. [명단 저장]을 눌러야 적용됩니다.` : '비밀번호가 없는 학생이 없습니다'); } }, '비밀번호 자동으로 만들기'),
+      h('button', { onclick: () => { const on = !rows.every((r) => r.show); rows.forEach((r) => { r.show = on; }); paintRows(); } }, '모두 보기/숨기기'),
+      h('button', { onclick: printPins }, '비밀번호 표 인쇄'),
       h('button', { class: 'danger', onclick: async () => { if (await confirmBox('모든 학생의 비밀번호를 없앨까요?\n[명단 저장]을 눌러야 적용됩니다.', '모두 없애기', 'danger')) { rows.forEach((r) => { r.pin = ''; }); paintRows(); } } }, '비밀번호 모두 없애기')),
     h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), h('th', { class: 'l' }, '비밀번호'), h('th', { class: 'noprint' }, ''))), tbody)),
-    h('p', { class: 'muted small noprint' }, '비밀번호를 넣은 학생은 자기 이름을 누른 뒤 비밀번호가 맞아야 들어갈 수 있습니다. 비워 두면 비밀번호 없이 들어갑니다. 한 번 맞게 입력한 기기에서는 다시 묻지 않으며, 비밀번호를 바꾸면 다시 묻습니다.'),
+    h('p', { class: 'muted small noprint' }, '비밀번호를 넣은 학생은 자기 이름을 누른 뒤 비밀번호가 맞아야 들어갈 수 있습니다. 비워 두면 비밀번호 없이 들어갑니다. 한 번 맞게 입력한 기기에서는 다시 묻지 않으며, 비밀번호를 바꾸면 다시 묻습니다. 비밀번호 표는 지금 화면에 적힌 값으로 인쇄되니, 고친 뒤에는 [명단 저장]도 꼭 눌러 주세요.'),
     h('div', { class: 'noprint', style: 'margin-top:14px' }, bulk, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { onclick: addBulk }, '+ 학생 추가'), h('span', { class: 'spacer' }), countEl, h('button', { class: 'primary big', onclick: save }, '명단 저장')))));
   paintRows();
 }

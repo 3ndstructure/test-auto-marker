@@ -130,3 +130,14 @@ tfoot td { background: #f7f9fc; font-weight: 600; }
   .tablewrap { overflow: visible; border: none; } th { position: static; }
 }
 .frac input::placeholder { font-size: 13px; }
+
+/* 비밀번호 표 (인쇄 전용) */
+.pinsheet { display: none; }
+@media print {
+  @page { size: A4; margin: 12mm; }
+  body.print-pins #app > *:not(.pinsheet) { display: none !important; }
+  body.print-pins .pinsheet { display: grid; gap: 0; }
+  .pincell { border: 1px dashed #888; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1mm; overflow: hidden; break-inside: avoid; padding: 0 2mm; text-align: center; line-height: 1.2; }
+  .pincell b { font-size: 1.5em; letter-spacing: .12em; }
+}
+@media print { #toast { display: none !important; } }
