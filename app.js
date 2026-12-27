@@ -11,7 +11,7 @@ import {
   TYPES, ESSAY_SIZES, ESSAY_ROWS, CIRCLED, toList, isEmpty, hasKey, gradeStudent,
   fmtAnswer, fmtKey, totalPoints
 } from './grading.js';
-import { analyzeExam, analyzeAnswerKey, generateFeedback } from './ai.js';
+import { analyzeExam, analyzeAnswerKey, generateFeedback, generateOverall } from './ai.js';
 
 // ───────────────────────── 공통 도구 ─────────────────────────
 const $app = document.getElementById('app');
@@ -864,24 +864,110 @@ async function studentsTab(rekey) {
 // ── 종합 성적 ──
 async function summaryTab() {
   teacherShell(h('p', { class: 'muted' }, '불러오는 중…'));
-  const [stuObj, exObj, subsAll, keysAll, manAll] = await Promise.all([val('students'), val('exams'), val('subs'), val('keys'), val('manual')]);
+  const [stuObj, exObj, subsAll, keysAll, manAll, reflAll, ovRaw] = await Promise.all([val('students'), val('exams'), val('subs'), val('keys'), val('manual'), val('reflect'), val('private/overall')]);
   const students = await loadStudents(stuObj);
   const exams = sortExams(exObj).filter((e) => e.status === 'closed').reverse();
+  const overall = ovRaw || {};
+  let busy = false;
+  // 시험별·학생별 채점과 영역 통계
   const cols = exams.map((e) => {
     const keys = toList((keysAll || {})[e.id], e.questions.length);
-    return { e, full: totalPoints(e.questions), by: Object.fromEntries(students.map((s) => { const sub = ((subsAll || {})[e.id] || {})[s.id]; return [s.id, sub ? gradeStudent(e.questions, keys, sub.answers, ((manAll || {})[e.id] || {})[s.id]) : null]; })) };
+    const by = {};
+    for (const s of students) {
+      const sub = ((subsAll || {})[e.id] || {})[s.id];
+      if (!sub) { by[s.id] = null; continue; }
+      const g = gradeStudent(e.questions, keys, sub.answers, ((manAll || {})[e.id] || {})[s.id]);
+      const items = g.items.map((it) => ({ p: it.pts, s: it.score == null ? -1 : it.score, w: isWrong(it) ? 1 : 0 }));
+      const notes = ((((reflAll || {})[e.id] || {})[s.id]) || {}).notes || {};
+      by[s.id] = { ...g, areas: areaStats(e.questions, items),
+        wrong: items.map((it, i) => (it.w ? { label: e.questions[i].label, area: e.questions[i].area || null, element: e.questions[i].element || null, reason: notes['q' + i] || null } : null)).filter(Boolean) };
+    }
+    const areaNames = [...new Set(e.questions.map((q) => q.area).filter(Boolean))];
+    return { e, full: totalPoints(e.questions), by, areaNames };
   });
   const text = (g) => (g ? g.total + (g.pending ? '+✎' : '') : '');
-  teacherShell(
-    h('div', { class: 'row noprint' }, h('h2', { style: 'margin:0' }, '종합 성적 (마감된 시험)'), h('span', { class: 'spacer' }),
-      h('button', { onclick: () => download('종합성적.csv', csv([['번호', '이름', ...cols.map((c) => `${c.e.title}(${c.full})`)], ...students.map((s) => [s.no, s.name, ...cols.map((c) => text(c.by[s.id]))])])) }, '엑셀용 파일(CSV) 내려받기'),
-      h('button', { onclick: () => window.print() }, '인쇄')),
-    cols.length ? h('div', { class: 'tablewrap', style: 'margin-top:10px' }, h('table', null,
-      h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), cols.map((c) => h('th', null, c.e.title, h('div', { class: 'muted', style: 'font-weight:400' }, `${c.e.date || ''} · ${c.full}점`))))),
-      h('tbody', null, students.map((s) => h('tr', null, h('td', null, s.no), h('td', { class: 'l' }, s.name), cols.map((c) => h('td', { class: c.by[s.id] && c.by[s.id].pending ? 'p' : '' }, text(c.by[s.id]) || h('span', { class: 'muted' }, '미응시')))))),
-      h('tfoot', null, h('tr', null, h('td', { colspan: 2 }, '평균'), cols.map((c) => { const g = Object.values(c.by).filter(Boolean); return h('td', null, g.length ? Math.round((g.reduce((n, x) => n + x.total, 0) / g.length) * 10) / 10 : ''); })))))
-      : h('div', { class: 'card center muted' }, '아직 마감된 시험이 없습니다.'),
-    h('p', { class: 'muted small' }, '✎ 표시는 서술·논술형 등 선생님이 아직 채점하지 않은 문항이 있다는 뜻입니다.'));
+  const areaCols = cols.flatMap((c) => c.areaNames.map((area) => ({ c, area })));
+  const areaOf = (c, sid, area) => (c.by[sid] ? c.by[sid].areas.find((a) => a.area === area) : null);
+  const weakOf = (sid) => areaCols.map(({ c, area }) => { const a = areaOf(c, sid, area); return a && a.pct < 60 ? `${c.e.title}·${area}` : null; }).filter(Boolean);
+  const took = (sid) => cols.some((c) => c.by[sid]);
+  const payload = (s) => ({ exams: cols.filter((c) => c.by[s.id]).map((c) => ({ title: c.e.title, score: c.by[s.id].total, full: c.full, areas: c.by[s.id].areas.map((a) => ({ area: a.area, percent: a.pct, wrong: a.wrong })), wrong: c.by[s.id].wrong })) });
+
+  async function runAI(targets) {
+    if (busy || !targets.length) return;
+    busy = true; paint();
+    try {
+      const cfg = await val('private/ai');
+      for (let at = 0; at < targets.length; at += 5) {
+        const chunk = targets.slice(at, at + 5);
+        const res = await generateOverall(cfg, chunk.map((s, n) => ({ s: n, ...payload(s) })));
+        const upd = {};
+        chunk.forEach((s, n) => { if (res[n]) { overall[s.id] = { text: res[n], by: 'ai', at: Date.now() }; upd[`private/overall/${s.id}`] = overall[s.id]; } });
+        if (Object.keys(upd).length) await update(R('/'), upd);
+        paint();
+      }
+      toast('종합 평가를 만들었습니다');
+    } catch (e) { await alertBox(e.message || String(e)); }
+    busy = false; paint();
+  }
+
+  async function profile(s) {
+    if (!took(s.id)) { toast('응시한 시험이 없는 학생입니다'); return; }
+    const ta = h('textarea', { rows: 7, value: (overall[s.id] || {}).text || '', placeholder: '이 학생의 종합 평가를 직접 쓰거나, 아래 [AI로 쓰기]를 눌러 초안을 받아 고쳐 쓰세요.' });
+    const act = await dialog(h('div', null, h('h2', null, s.label),
+      h('p', null, h('label', null, '종합 평가'), ta),
+      cols.filter((c) => c.by[s.id]).map((c) => { const g = c.by[s.id];
+        return h('div', { class: 'qedit' }, h('b', null, c.e.title), h('span', { class: 'muted small' }, `  ${c.e.date || ''} · ${text(g)} / ${c.full}점`),
+          g.areas.length ? h('p', { class: 'small' }, g.areas.map((a) => h('span', { class: 'badge ' + (a.pct >= 80 ? 'open' : a.pct >= 60 ? 'warn' : 'bad'), style: 'margin-right:6px' }, `${a.area} ${a.pct}%`))) : null,
+          g.wrong.length ? h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['문항', '영역', '평가 요소', '학생이 쓴 틀린 이유'].map((t) => h('th', { class: 'l' }, t)))),
+            h('tbody', null, g.wrong.map((w) => h('tr', null, h('td', { class: 'l' }, w.label), h('td', { class: 'l' }, w.area || '-'), h('td', { class: 'wrap' }, w.element || '-'), h('td', { class: 'wrap', style: 'white-space:pre-wrap' }, w.reason || h('span', { class: 'muted' }, '(되돌아보기 안 씀)')))))))
+            : h('p', { class: 'small muted' }, '틀린 문항 없음')); })),
+      [{ label: '닫기', value: 'close' }, { label: 'AI로 쓰기', value: 'ai' }, { label: '저장', value: 'save', class: 'primary' }]);
+    if (act === 'save') {
+      const v = ta.value.trim();
+      try { await set(R(`private/overall/${s.id}`), v ? { text: v, by: 'teacher', at: Date.now() } : null); if (v) overall[s.id] = { text: v, by: 'teacher' }; else delete overall[s.id]; toast('저장했습니다'); paint(); }
+      catch (e) { alertBox(errText(e)); }
+    } else if (act === 'ai') {
+      if (ta.value.trim() && !(await confirmBox('지금 적힌 종합 평가를 AI가 새로 쓴 글로 바꿀까요?', '바꾸기'))) return profile(s);
+      await runAI([s]); profile(s);
+    }
+  }
+
+  function paint() {
+    const active = students.filter((s) => took(s.id));
+    const todo = active.filter((s) => !overall[s.id]);
+    const pctCell = (a) => (a ? h('td', { class: a.pct >= 80 ? 'o' : a.pct >= 60 ? 'p' : 'x', title: a.wrong.length ? '틀린 문항: ' + a.wrong.join(', ') : '' }, a.pct + '%') : h('td', { class: 'muted' }, ''));
+    const avgPct = ({ c, area }) => { const v = students.map((s) => areaOf(c, s.id, area)).filter(Boolean); return v.length ? Math.round(v.reduce((n, a) => n + a.pct, 0) / v.length) : null; };
+    teacherShell(
+      h('div', { class: 'row noprint' }, h('h2', { style: 'margin:0' }, '종합 성적 (마감된 시험)'), h('span', { class: 'spacer' }),
+        h('button', { onclick: () => download('종합성적.csv', csv([['번호', '이름', ...cols.map((c) => `${c.e.title}(${c.full})`), ...areaCols.map(({ c, area }) => `${c.e.title}·${area}(%)`), '약한 영역', '종합 평가'],
+          ...students.map((s) => [s.no, s.name, ...cols.map((c) => text(c.by[s.id])), ...areaCols.map(({ c, area }) => { const a = areaOf(c, s.id, area); return a ? a.pct : ''; }), weakOf(s.id).join(', '), (overall[s.id] || {}).text || ''])])) }, '엑셀용 파일(CSV) 내려받기'),
+        h('button', { onclick: () => window.print() }, '인쇄')),
+      !cols.length ? h('div', { class: 'card center muted' }, '아직 마감된 시험이 없습니다.') : [
+        h('div', { class: 'tablewrap', style: 'margin-top:10px' }, h('table', null,
+          h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), cols.map((c) => h('th', null, c.e.title, h('div', { class: 'muted', style: 'font-weight:400' }, `${c.e.date || ''} · ${c.full}점`))), h('th', { class: 'l' }, '약한 영역 (60% 미만)'))),
+          h('tbody', null, students.map((s) => h('tr', { class: 'clickable', onclick: () => profile(s) }, h('td', null, s.no), h('td', { class: 'l' }, s.name),
+            cols.map((c) => h('td', { class: c.by[s.id] && c.by[s.id].pending ? 'p' : '' }, text(c.by[s.id]) || h('span', { class: 'muted' }, '미응시'))),
+            h('td', { class: 'wrap' }, weakOf(s.id).join(', ') || h('span', { class: 'muted' }, '-'))))),
+          h('tfoot', null, h('tr', null, h('td', { colspan: 2 }, '평균'), cols.map((c) => { const g = Object.values(c.by).filter(Boolean); return h('td', null, g.length ? Math.round((g.reduce((n, x) => n + x.total, 0) / g.length) * 10) / 10 : ''); }), h('td'))))),
+        h('p', { class: 'muted small' }, '✎ 표시는 서술·논술형 등 선생님이 아직 채점하지 않은 문항이 있다는 뜻입니다. 학생 줄을 누르면 그 학생의 영역별 성취와 되돌아보기를 한눈에 봅니다.'),
+
+        h('h2', { style: 'margin-top:26px' }, '영역별 성취'),
+        areaCols.length ? h('div', { class: 'tablewrap' }, h('table', null,
+          h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), areaCols.map(({ c, area }) => h('th', null, area, h('div', { class: 'muted', style: 'font-weight:400' }, c.e.title))))),
+          h('tbody', null, students.map((s) => h('tr', { class: 'clickable', onclick: () => profile(s) }, h('td', null, s.no), h('td', { class: 'l' }, s.name), areaCols.map(({ c, area }) => pctCell(areaOf(c, s.id, area)))))),
+          h('tfoot', null, h('tr', null, h('td', { colspan: 2 }, '학급 평균'), areaCols.map((ac) => { const v = avgPct(ac); return h('td', { class: v == null ? '' : v >= 80 ? 'o' : v >= 60 ? 'p' : 'x' }, v == null ? '' : v + '%'); })))))
+          : h('div', { class: 'card muted' }, '내용 영역이 입력된 문항이 아직 없습니다. [문항·정답]에서 문항마다 "내용 영역"을 넣거나, 정답지(해설지)를 올려 자동으로 채우면 이곳에 영역별 성취가 나타납니다.'),
+
+        h('div', { class: 'row', style: 'margin-top:26px' }, h('h2', { style: 'margin:0' }, '종합 평가'), h('span', { class: 'spacer' }),
+          h('button', { class: 'primary noprint', disabled: busy || !todo.length, onclick: () => runAI(todo) }, busy ? 'AI가 종합 평가를 쓰는 중…' : `AI 종합 평가 만들기 (${todo.length}명)`),
+          active.length > todo.length ? h('button', { class: 'noprint', disabled: busy, onclick: async () => { if (await confirmBox('이미 있는 종합 평가도 모두 새로 쓸까요?\n직접 고친 내용도 새 글로 바뀝니다.', '모두 다시 만들기')) runAI(active); } }, '모두 다시 만들기') : null),
+        h('div', { class: 'tablewrap', style: 'margin-top:10px' }, h('table', null,
+          h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), h('th', { class: 'l' }, '종합 평가'))),
+          h('tbody', null, active.map((s) => h('tr', { class: 'clickable', onclick: () => profile(s) }, h('td', null, s.no), h('td', { class: 'l' }, s.name),
+            h('td', { class: 'wrap', style: 'max-width:none;white-space:pre-wrap' }, (overall[s.id] || {}).text || h('span', { class: 'muted' }, '아직 없음 — 눌러서 쓰기'))))))),
+        h('p', { class: 'muted small' }, '종합 평가는 마감된 모든 시험의 점수, 영역별 성취, 틀린 문항의 평가 요소, 학생이 되돌아보기에 쓴 틀린 이유를 함께 보고 씁니다. 선생님만 볼 수 있고 학생 화면에는 나타나지 않습니다. AI에는 학생 이름을 보내지 않습니다. AI가 쓴 글은 초안이니 꼭 읽고 고쳐 주세요.')]);
+  }
+  paint();
 }
 
 // ── 설정 ──
