@@ -10,7 +10,11 @@
     },
     "students": {
       ".read": "auth != null",
-      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid"
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
+      "$student": {
+        ".validate": "newData.hasChildren(['no', 'enc'])",
+        "name": { ".validate": false }
+      }
     },
     "exams": {
       ".read": "auth != null",

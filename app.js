@@ -93,7 +93,7 @@ const isTeacherRoute = () => location.hash.startsWith('#teacher');
 let user = null;
 let routeToken = 0;
 function route() {
-  clearListeners(); $modal.replaceChildren(); routeToken++;
+  captureKey(); clearListeners(); $modal.replaceChildren(); routeToken++;
   if (isTeacherRoute()) teacherStart(); else studentStart();
 }
 window.addEventListener('hashchange', route);
@@ -103,7 +103,43 @@ onAuthStateChanged(auth, (u) => {
   route();
 });
 
-const sortStudents = (obj) => Object.entries(obj || {}).map(([id, s]) => ({ id, ...s })).sort((a, b) => (a.no || 0) - (b.no || 0));
+// ── 학생 이름 암호화 ──
+// Firebase에는 이름 대신 암호문(enc)만 저장합니다. 푸는 열쇠는 학생용 주소의 # 뒤(#k=...)와
+// 각 기기의 브라우저에만 있고, 서버(Firebase·GitHub)로는 전송·저장되지 않습니다.
+const b64 = {
+  enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  dec: (str) => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+};
+let memKey = null;
+const classKey = () => LS.get('classKey') || memKey;
+const setClassKey = (k) => { memKey = k; LS.set('classKey', k); };
+const newClassKey = () => b64.enc(crypto.getRandomValues(new Uint8Array(16)));
+const keyFromText = (t) => { const m = String(t || '').trim().match(/(?:#k=)?([\w-]{20,})$/); return m ? m[1] : null; };
+function captureKey() { const m = location.hash.match(/^#k=([\w-]{20,})/); if (m) setClassKey(m[1]); }
+const studentLink = () => `${location.origin}${location.pathname}#k=${classKey()}`;
+const keyCache = {};
+const cryptoKey = (k) => (keyCache[k] = keyCache[k] || crypto.subtle.importKey('raw', b64.dec(k), 'AES-GCM', false, ['encrypt', 'decrypt']));
+async function encName(name, k) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await cryptoKey(k), new TextEncoder().encode(name));
+  return b64.enc(iv) + '.' + b64.enc(ct);
+}
+async function decName(enc, k) {
+  try {
+    const [iv, ct] = String(enc).split('.');
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64.dec(iv) }, await cryptoKey(k), b64.dec(ct)));
+  } catch (e) { return null; }
+}
+// 명단을 번호순으로 정리하고 이름을 풉니다. 열쇠가 없으면 "3번"처럼 번호만 보입니다.
+async function loadStudents(obj) {
+  const k = classKey();
+  const list = Object.entries(obj || {}).map(([id, s]) => ({ id, ...s })).sort((a, b) => (a.no || 0) - (b.no || 0));
+  for (const s of list) {
+    const n = s.enc && k ? await decName(s.enc, k) : null;
+    s.named = !!n; s.name = n || `${s.no}번`; s.label = n ? `${s.no}번 ${n}` : `${s.no}번`;
+  }
+  return list;
+}
 const sortExams = (obj) => Object.entries(obj || {}).map(([id, e]) => ({ id, ...e, questions: toList(e.questions) }))
   .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (b.createdAt || 0) - (a.createdAt || 0));
 
@@ -111,9 +147,9 @@ const sortExams = (obj) => Object.entries(obj || {}).map(([id, e]) => ({ id, ...
 function studentStart() {
   const sid = LS.get('studentId');
   const token = routeToken;
-  listen('students', (obj) => {
+  listen('students', async (obj) => {
+    const students = await loadStudents(obj);
     if (token !== routeToken) return;
-    const students = sortStudents(obj);
     const me = students.find((s) => s.id === sid);
     clearListeners();
     if (me) studentExamList(me); else studentPick(students);
@@ -129,10 +165,11 @@ function studentPick(students) {
       ? h('div', { class: 'name-grid', style: 'margin-top:16px' }, students.map((s) =>
         h('button', {
           onclick: async () => {
-            if (await confirmBox(`${s.no}번 ${s.name}\n\n본인이 맞나요?`, '네, 맞아요')) { LS.set('studentId', s.id); studentExamList(s); }
+            if (await confirmBox(`${s.label}\n\n본인이 맞나요?`, '네, 맞아요')) { LS.set('studentId', s.id); studentExamList(s); }
           }
-        }, h('span', { class: 'no' }, s.no + '번'), s.name)))
+        }, s.named ? h('span', { class: 'no' }, s.no + '번') : null, s.name)))
       : h('div', { class: 'card' }, h('p', null, '아직 학생 명단이 없습니다. 선생님께 알려 주세요.')),
+    students.some((s) => !s.named) ? h('p', { class: 'muted small center', style: 'margin-top:14px' }, '이름이 보이지 않으면 선생님이 알려 준 주소(바로가기)로 다시 들어오세요. 번호를 눌러도 됩니다.') : null,
     teacherLink());
 }
 
@@ -142,7 +179,7 @@ function studentExamList(me) {
   const box = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
   show(
     h('div', { class: 'topbar' },
-      h('h1', null, `${me.no}번 ${me.name}`), h('span', { class: 'spacer' }),
+      h('h1', null, me.label), h('span', { class: 'spacer' }),
       h('button', { class: 'sm', onclick: async () => { if (await confirmBox('다른 학생으로 바꿀까요?', '바꾸기')) { LS.set('studentId', null); route(); } } }, '내가 아니에요')),
     h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, teacherLink());
   let seq = 0;
@@ -268,7 +305,7 @@ function studentSheet(me, exam, sub) {
       bar.append(h('button', { onclick: () => studentExamList(me) }, '목록으로'));
     } else bar.append(state, h('button', { class: 'ok big', onclick: submit }, '제출하기'));
     show(
-      h('div', { class: 'topbar' }, h('h1', null, exam.title), h('span', { class: 'spacer' }), h('span', { class: 'badge' }, `${me.no}번 ${me.name}`)),
+      h('div', { class: 'topbar' }, h('h1', null, exam.title), h('span', { class: 'spacer' }), h('span', { class: 'badge' }, me.label)),
       !locked ? h('p', { class: 'muted small' }, '답을 쓰면 자동으로 저장됩니다. 다 풀면 아래 [제출하기]를 누르세요.') : null,
       h('div', { class: locked ? 'locked' : '' }, qEls),
       !locked ? h('p', { class: 'center' }, h('button', { class: 'link', onclick: async () => { if (dirty) await save(); studentExamList(me); } }, '← 제출하지 않고 목록으로 (답은 저장됩니다)')) : null,
@@ -550,7 +587,7 @@ async function editView(exam, body) {
 
 // ── 진행 현황 ──
 async function monitorView(exam, body) {
-  const students = sortStudents(await val('students'));
+  const students = await loadStudents(await val('students'));
   const table = h('div'), stats = h('div');
   const closeBtn = h('button', { class: 'ok big', onclick: finish }, '시험 마무리 및 채점');
   async function finish() {
@@ -610,7 +647,7 @@ async function resultView(exam, body) {
     return;
   }
   const [stuObj, subsObj, keyRaw, manObj] = await Promise.all([val('students'), val(`subs/${exam.id}`), val(`keys/${exam.id}`), val(`manual/${exam.id}`)]);
-  const students = sortStudents(stuObj), subs = subsObj || {}, manual = manObj || {};
+  const students = await loadStudents(stuObj), subs = subsObj || {}, manual = manObj || {};
   const qs = exam.questions, keys = toList(keyRaw, qs.length);
   const full = totalPoints(qs);
   let mode = 'ox';
@@ -681,7 +718,7 @@ async function resultView(exam, body) {
         h('td', { class: 'wrap', style: 'white-space:pre-wrap' }, fmtKey(q, keys[i]) || h('span', { class: 'muted' }, '-')),
         h('td', null, inp, h('span', { class: 'muted small' }, ` / ${q.points}`), it.auto === null && !it.manual && !it.empty ? h('div', { class: 'small', style: 'color:var(--warn)' }, '채점 필요') : null));
     });
-    const ok = await dialog(h('div', null, h('h2', null, `${r.s.no}번 ${r.s.name}`),
+    const ok = await dialog(h('div', null, h('h2', null, r.s.label),
       h('p', { class: 'muted small' }, '점수 칸을 고치면 자동 채점 결과 대신 그 점수가 반영됩니다. (부분 점수 가능)'),
       h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['문항', '학생 답', '정답/모범답안', '점수'].map((t) => h('th', null, t)))), h('tbody', null, rowsEl)))),
       [{ label: '닫기', value: false }, { label: '점수 저장', value: true, class: 'primary' }]);
@@ -700,26 +737,50 @@ async function resultView(exam, body) {
 }
 
 // ── 학생 명단 ──
-async function studentsTab() {
-  const students = sortStudents(await val('students'));
+async function studentsTab(rekey) {
+  const students = await loadStudents(await val('students'));
+  const locked = students.some((s) => s.enc && !s.named);
+  if (locked && !rekey) {
+    const inp = h('input', { type: 'text', class: 'wfull', placeholder: '학생용 주소(…#k=…)를 붙여 넣으세요' });
+    teacherShell(h('div', { class: 'card' },
+      h('h2', null, '이 기기에는 학생 이름을 푸는 열쇠가 없습니다'),
+      h('p', null, '학생 이름은 암호로 바뀌어 저장되어 있고, 푸는 열쇠는 "학생용 주소" 안에만 들어 있습니다. 보관해 둔 학생용 주소를 아래에 붙여 넣으면 이름이 다시 보입니다. (열쇠가 없어도 시험 진행과 채점은 번호로 그대로 할 수 있습니다)'),
+      h('div', { class: 'row' }, inp, h('button', {
+        class: 'primary', onclick: async () => {
+          const k = keyFromText(inp.value);
+          if (!k || !(await decName(students.find((s) => s.enc).enc, k))) { alertBox('이 명단의 열쇠가 아닙니다. 주소를 처음부터 끝까지 그대로 붙여 넣었는지 확인해 주세요.'); return; }
+          setClassKey(k); toast('이름을 불러왔습니다'); teacherHome();
+        }
+      }, '확인')),
+      h('p', { class: 'small', style: 'margin-top:18px' }, h('button', { class: 'link', onclick: async () => { if (await confirmBox('새 열쇠를 만들고 이름을 다시 입력할까요?\n학생 번호와 지난 시험 기록은 그대로 유지됩니다. 전에 쓰던 학생용 주소로는 이름이 보이지 않게 되므로, 새 주소를 다시 나눠 줘야 합니다.', '새로 입력')) studentsTab(true); } }, '학생용 주소를 잃어버렸어요 → 이름 다시 입력하기'))));
+    return;
+  }
   const ta = h('textarea', { rows: Math.max(10, students.length + 2), placeholder: '한 줄에 한 명씩 이름을 적으세요.\n예)\n김가은\n박도윤\n이서준', value: students.map((s) => s.name).join('\n') });
   const save = async () => {
     const names = ta.value.split('\n').map((s) => s.trim());
     while (names.length && !names[names.length - 1]) names.pop();
+    const key = rekey ? newClassKey() : classKey() || newClassKey();
     const upd = {};
-    names.forEach((name, i) => {
+    for (let i = 0; i < names.length; i++) {
       const old = students[i];
-      if (!name) { if (old) upd[`students/${old.id}`] = null; return; }
-      upd[`students/${old ? old.id : push(R('students')).key}`] = { no: i + 1, name };
-    });
+      if (!names[i]) { if (old) upd[`students/${old.id}`] = null; continue; }
+      upd[`students/${old ? old.id : push(R('students')).key}`] = { no: i + 1, enc: await encName(names[i], key) };
+    }
     students.slice(names.length).forEach((s) => { upd[`students/${s.id}`] = null; });
     const removed = Object.values(upd).filter((v) => v === null).length;
     if (removed && !(await confirmBox(`${removed}명이 명단에서 빠집니다. 계속할까요?\n(빠진 학생의 지난 시험 답안은 결과 표에 더 이상 나타나지 않습니다)`, '저장'))) return;
-    try { if (Object.keys(upd).length) await update(R('/'), upd); toast('명단을 저장했습니다'); teacherHome(); } catch (e) { alertBox(errText(e)); }
+    try { if (Object.keys(upd).length) await update(R('/'), upd); setClassKey(key); toast('명단을 저장했습니다'); teacherHome(); } catch (e) { alertBox(errText(e)); }
   };
-  teacherShell(h('div', { class: 'card' },
-    h('h2', null, '학생 명단'),
-    h('p', { class: 'muted small' }, '한 줄에 한 명씩, 번호 순서대로 적으면 위에서부터 1번, 2번… 이 됩니다. 엑셀의 이름 열을 복사해 붙여 넣어도 됩니다. 이름을 고칠 때는 그 줄에서 고치세요(줄 순서가 곧 번호입니다). 전출 학생은 줄을 비워 두면 다른 학생 번호가 바뀌지 않습니다.'),
+  const linkBox = classKey() && students.length && !rekey ? h('div', { class: 'card', style: 'border-color:var(--brand)' },
+    h('h2', null, '학생용 주소 (꼭 보관하세요)'),
+    h('input', { type: 'text', class: 'wfull', readonly: true, value: studentLink(), onfocus: (e) => e.target.select() }),
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: async () => { try { await navigator.clipboard.writeText(studentLink()); toast('주소를 복사했습니다'); } catch (e) { toast('주소 칸을 눌러 직접 복사해 주세요'); } } }, '주소 복사')),
+    h('p', { class: 'small' }, '학생 태블릿에는 ', h('b', null, '이 주소'), '로 바로가기를 만들어 주세요. 주소 끝의 #k=… 부분이 이름을 푸는 열쇠입니다.'),
+    h('p', { class: 'muted small' }, 'Firebase에는 이름 대신 암호문만 저장되고, 열쇠는 이 주소와 각 기기의 브라우저에만 있습니다. 이 주소를 메모장·수업 자료 등에 따로 적어 두세요. 잃어버리면 이름을 다시 입력해야 합니다(번호와 시험 기록은 유지). 열쇠 없이 들어온 기기에는 "1번, 2번…"처럼 번호만 보입니다.')) : null;
+  teacherShell(linkBox, h('div', { class: 'card' },
+    h('h2', null, rekey ? '학생 명단 — 이름 다시 입력' : '학생 명단'),
+    rekey ? h('p', { style: 'color:var(--warn)' }, '각 줄의 "1번, 2번…"을 그 번호 학생의 이름으로 바꿔 적은 뒤 저장하세요.') : null,
+    h('p', { class: 'muted small' }, '한 줄에 한 명씩, 번호 순서대로 적으면 위에서부터 1번, 2번… 이 됩니다. 엑셀의 이름 열을 복사해 붙여 넣어도 됩니다. 이름을 고칠 때는 그 줄에서 고치세요(줄 순서가 곧 번호입니다). 전출 학생은 줄을 비워 두면 다른 학생 번호가 바뀌지 않습니다. 이름은 암호로 바뀌어 저장됩니다.'),
     ta, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: save }, '명단 저장'), h('span', { class: 'muted' }, `현재 ${students.length}명`))));
 }
 
@@ -727,7 +788,7 @@ async function studentsTab() {
 async function summaryTab() {
   teacherShell(h('p', { class: 'muted' }, '불러오는 중…'));
   const [stuObj, exObj, subsAll, keysAll, manAll] = await Promise.all([val('students'), val('exams'), val('subs'), val('keys'), val('manual')]);
-  const students = sortStudents(stuObj);
+  const students = await loadStudents(stuObj);
   const exams = sortExams(exObj).filter((e) => e.status === 'closed').reverse();
   const cols = exams.map((e) => {
     const keys = toList((keysAll || {})[e.id], e.questions.length);
