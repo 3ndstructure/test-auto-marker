@@ -11,6 +11,7 @@ import {
   TYPES, ESSAY_SIZES, ESSAY_ROWS, CIRCLED, toList, isEmpty, hasKey, gradeStudent,
   fmtAnswer, fmtKey, totalPoints
 } from './grading.js';
+import { qrcode } from './vendor/qrcode.mjs';
 import { analyzeExam, analyzeAnswerKey, generateFeedback, generateOverall } from './ai.js';
 
 // ───────────────────────── 공통 도구 ─────────────────────────
@@ -909,10 +910,25 @@ async function studentsTab(rekey) {
     }
     try { if (Object.keys(upd).length) await update(R('/'), upd); setClassKey(key); toast('명단을 저장했습니다'); teacherHome(); } catch (e) { alertBox(errText(e)); }
   };
+  // 학생용 주소 QR 코드: 이 브라우저 안에서만 만들어지고 다른 사이트로 주소를 보내지 않음
+  const qrSheet = h('div', { class: 'qrsheet' });
+  const qrSvg = (cell) => { const q = qrcode(0, 'M'); q.addData(studentLink()); q.make(); const box = h('div', { class: 'qr' }); box.innerHTML = q.createSvgTag({ cellSize: cell, margin: cell * 4, scalable: true }); return box; };
+  const printQr = (n) => {
+    $modal.replaceChildren();
+    qrSheet.className = 'qrsheet ' + (n === 1 ? 'one' : 'many');
+    qrSheet.replaceChildren(...Array.from({ length: n }, () => h('div', { class: 'qrcell' }, qrSvg(4), h('b', null, '우리 반 답안지'), n === 1 ? h('span', null, '카메라로 QR 코드를 찍어 들어오세요') : null)));
+    document.body.classList.add('print-qr');
+    window.addEventListener('afterprint', () => document.body.classList.remove('print-qr'), { once: true });
+    window.print();
+  };
+  const showQr = () => dialog(h('div', { class: 'center' }, h('h2', null, '학생용 주소 QR 코드'), h('div', { style: 'max-width:min(70vh,460px);margin:0 auto' }, qrSvg(6)),
+    h('p', { class: 'muted small' }, '교실 화면에 띄우거나 인쇄해서 나눠 주세요. 이 QR 코드에는 이름을 푸는 열쇠가 들어 있으니 우리 반 안에서만 쓰세요.'),
+    h('div', { class: 'row', style: 'justify-content:center' }, h('button', { onclick: () => printQr(1) }, '크게 1개 인쇄'), h('button', { onclick: () => printQr(12) }, '나눠 줄 12개 인쇄'))),
+    [{ label: '닫기', value: true, class: 'primary' }]);
   const linkBox = classKey() && students.length && !rekey ? h('div', { class: 'card noprint', style: 'border-color:var(--brand)' },
     h('h2', null, '학생용 주소 (꼭 보관하세요)'),
     h('input', { type: 'text', class: 'wfull', readonly: true, value: studentLink(), onfocus: (e) => e.target.select() }),
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: async () => { try { await navigator.clipboard.writeText(studentLink()); toast('주소를 복사했습니다'); } catch (e) { toast('주소 칸을 눌러 직접 복사해 주세요'); } } }, '주소 복사')),
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: async () => { try { await navigator.clipboard.writeText(studentLink()); toast('주소를 복사했습니다'); } catch (e) { toast('주소 칸을 눌러 직접 복사해 주세요'); } } }, '주소 복사'), h('button', { onclick: showQr }, 'QR 코드 보기·인쇄')),
     h('p', { class: 'small' }, '학생 태블릿에는 ', h('b', null, '이 주소'), '로 바로가기를 만들어 주세요. 주소 끝의 #k=… 부분이 이름을 푸는 열쇠입니다.'),
     h('p', { class: 'muted small' }, 'Firebase에는 이름 대신 암호문만 저장되고, 열쇠는 이 주소와 각 기기의 브라우저에만 있습니다. 이 주소를 메모장·수업 자료 등에 따로 적어 두세요. 잃어버리면 이름을 다시 입력해야 합니다(번호와 시험 기록은 유지). 열쇠 없이 들어온 기기에는 "1번, 2번…"처럼 번호만 보입니다.')) : null;
   // 비밀번호 표 인쇄: 학생마다 한 칸씩, 되도록 A4 한 장에 들어가도록 칸 크기를 맞춤 (칸대로 잘라 나눠 줄 수 있음)
@@ -931,7 +947,7 @@ async function studentsTab(rekey) {
     window.addEventListener('afterprint', () => document.body.classList.remove('print-pins'), { once: true });
     window.print();
   };
-  teacherShell(linkBox, sheet, h('div', { class: 'card' },
+  teacherShell(linkBox, sheet, qrSheet, h('div', { class: 'card' },
     h('h2', null, rekey ? '학생 명단 — 이름 다시 입력' : '학생 명단'),
     rekey ? h('p', { style: 'color:var(--warn)' }, '번호마다 학생 이름을 다시 적은 뒤 저장하세요.') : null,
     h('p', { class: 'muted small noprint' }, '번호는 자유롭게 정할 수 있습니다(빈 번호가 있어도 됩니다). 번호나 이름을 고쳐도 그 학생의 시험 기록은 그대로 이어집니다. 이름은 암호로 바뀌어 저장됩니다.'),

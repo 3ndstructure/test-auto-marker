@@ -141,3 +141,19 @@ tfoot td { background: #f7f9fc; font-weight: 600; }
   .pincell b { font-size: 1.5em; letter-spacing: .12em; }
 }
 @media print { #toast { display: none !important; } }
+
+/* 학생용 주소 QR 코드 */
+.qr svg { width: 100%; height: auto; display: block; }
+.qrsheet { display: none; }
+@media print {
+  body.print-qr #app > *:not(.qrsheet) { display: none !important; }
+  body.print-qr #modal-root { display: none !important; }
+  body.print-qr .qrsheet { display: grid; }
+  .qrsheet.one { grid-template-columns: 1fr; justify-items: center; padding-top: 20mm; }
+  .qrsheet.one .qrcell { width: 130mm; font-size: 20pt; }
+  .qrsheet.many { grid-template-columns: repeat(3, 1fr); }
+  .qrsheet.many .qrcell { border: 1px dashed #888; padding: 3mm 6mm; height: 66mm; font-size: 11pt; }
+  .qrsheet.many .qrcell .qr { width: 48mm; }
+  .qrcell { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2mm; text-align: center; break-inside: avoid; }
+  .qrcell .qr { width: 100%; }
+}
