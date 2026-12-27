@@ -177,12 +177,22 @@ export async function analyzeExam(cfg, files) {
   return out;
 }
 
-const KEY_PROMPT = (qs) => `당신은 한국 학교 시험의 "정답지(정답표·모범답안)"를 읽어 온라인 답안지의 정답 칸을 채우는 도우미입니다.
-첨부한 파일은 정답지입니다. 아래는 이미 만들어 둔 답안지의 문항 목록입니다(i 는 문항 순서 번호).
+const KEY_PROMPT = (qs, title, section) => `당신은 한국 학교 시험의 "정답지(정답표·모범답안)"를 읽어 온라인 답안지의 정답 칸을 채우는 도우미입니다.
+첨부한 파일은 정답지입니다. 한 장에 여러 과목·여러 시험·여러 학년의 정답이 함께 실려 있을 수 있습니다.
+
+지금 정답을 채우려는 시험: "${title}" (모두 ${qs.length}문항)
+아래는 이 시험의 답안지 문항 목록입니다(i 는 문항 순서 번호).
 
 ${JSON.stringify(qs)}
 
-각 문항의 정답을 정답지에서 찾아, 문항의 type 에 맞는 형식으로 적어 주세요.
+먼저 할 일 — 구역 고르기:
+1. 정답지 전체를 훑어 과목·시험별로 나뉜 구역을 모두 찾아, 정답지에 적힌 이름 그대로 sections 에 적습니다(예: "국어", "수학", "사회 2단원"). 구역 구분이 없으면 sections 는 [] 입니다.
+2. ${section ? `이번에는 반드시 "${section}" 구역만 사용합니다. 다른 구역의 정답은 절대 쓰지 마세요.` : `그중 이 시험("${title}")에 해당하는 구역 하나를 고릅니다. 시험 이름의 과목명·단원명과 일치하는지를 가장 먼저 보고, 문항 수(${qs.length}문항)와 문항 유형(객관식/서술형 등)이 맞는지로 확인합니다.`}
+3. 고른 구역의 이름을 used 에 적습니다. 구역이 하나뿐이거나 구분이 없으면 used 는 null.
+4. 이름이 일치하는 구역이 없어 어느 구역인지 확신할 수 없으면 sure 를 false 로 하고, 가장 가능성이 높은 구역을 골라 답합니다.
+5. 정답은 고른 구역 안에서만 가져옵니다. 문항 번호가 같더라도 다른 과목 구역의 정답을 섞지 마세요.
+
+그다음 — 각 문항의 정답을 그 구역에서 찾아, 문항의 type 에 맞는 형식으로 적습니다.
 - choice → 정답 번호의 숫자 배열. 예: [3], 복수 정답이면 [2,4]
 - ox → "O" 또는 "X"
 - number, short → 문자열. 인정되는 답이 여러 개면 "서울|서울특별시" 처럼 | 로 구분
@@ -191,27 +201,33 @@ ${JSON.stringify(qs)}
 - essay → 모범 답안이나 채점 기준을 문자열로
 
 규칙:
-- 정답지에 적혀 있는 것만 옮깁니다. 정답지에서 찾을 수 없는 문항은 answer 를 null 로 두고, 직접 풀어서 추측하지 마세요.
+- 문항은 label(시험지의 문항 번호)로 정답지의 번호와 짝을 짓습니다. "서술형 1", "3-(1)" 같은 번호도 그대로 찾습니다.
+- 정답지에 적혀 있는 것만 옮깁니다. 찾을 수 없는 문항은 answer 를 null 로 두고, 직접 풀어서 추측하지 마세요.
 - 정답지에 문항별 배점이 적혀 있으면 points 에 숫자로, 없으면 null.
 - 문항 목록의 모든 문항에 대해 i 를 그대로 써서 하나씩 답합니다.
 
 아래 JSON 한 개만 출력하세요. 설명이나 코드블록 표시는 쓰지 않습니다.
-{"answers":[{"i":0,"answer":[3],"points":null}]}`;
+{"sections":["국어","수학"],"used":"수학","sure":true,"answers":[{"i":0,"answer":[3],"points":null}]}`;
 
 // 정답지 파일을 읽어 문항별 정답을 돌려줌: [{ i, key, points }] (정답을 찾은 문항만)
-export async function analyzeAnswerKey(cfg, files, questions) {
+// 반환: { found: [{ i, key, points }], sections: [구역 이름…], used: 사용한 구역 이름|null, sure: boolean }
+// opts.title = 시험 이름, opts.section = 사용할 구역을 직접 지정할 때
+export async function analyzeAnswerKey(cfg, files, questions, opts = {}) {
   if (!questions.length) throw new Error('먼저 문항을 만든 뒤에 정답지를 올려 주세요.');
-  const parts = await readFiles(cfg, files);
+  const parts = opts.parts || await readFiles(cfg, files);
   const brief = questions.map((q, i) => ({ i, label: q.label, type: q.type, ...(q.type === 'choice' ? { choices: q.choices || 5, multi: !!q.multi } : {}), ...(q.type === 'blanks' ? { blanks: q.blanks || 2 } : {}) }));
-  const raw = extractJson(await ask(cfg, parts, KEY_PROMPT(brief)));
-  const out = [];
+  const clean = (t) => String(t == null ? '' : t).replace(/["`\\\n\r]/g, ' ').trim().slice(0, 60);
+  const raw = extractJson(await ask(cfg, parts, KEY_PROMPT(brief, clean(opts.title) || '(이름 없음)', clean(opts.section))));
+  const found = [];
   for (const r of Array.isArray(raw.answers) ? raw.answers : []) {
     const i = parseInt(r.i, 10);
-    if (!(i >= 0 && i < questions.length) || out.some((o) => o.i === i)) continue;
+    if (!(i >= 0 && i < questions.length) || found.some((o) => o.i === i)) continue;
     const key = keyFromAnswer(questions[i], r.answer);
     const points = Number(r.points) > 0 ? Number(r.points) : null;
-    if (Object.keys(key).length || points != null) out.push({ i, key, points });
+    if (Object.keys(key).length || points != null) found.push({ i, key, points });
   }
-  if (!out.some((o) => Object.keys(o.key).length)) throw new Error('정답지에서 정답을 찾지 못했습니다. 파일이 선명한지, 정답지가 맞는지 확인해 주세요.');
-  return out;
+  const sections = [...new Set((Array.isArray(raw.sections) ? raw.sections : []).map(clean).filter(Boolean))].slice(0, 30);
+  const used = clean(opts.section) || clean(raw.used) || null;
+  if (!found.some((o) => Object.keys(o.key).length) && sections.length < 2) throw new Error('정답지에서 정답을 찾지 못했습니다. 파일이 선명한지, 정답지가 맞는지 확인해 주세요.');
+  return { found, sections, used, sure: raw.sure !== false, parts };
 }

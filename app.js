@@ -565,7 +565,28 @@ async function editView(exam, body) {
     keyBtn.disabled = true; keyBtn.textContent = 'AI가 정답지를 읽는 중… (최대 1~2분)';
     try {
       const cfg = await val('private/ai');
-      const found = await analyzeAnswerKey(cfg, files, qs);
+      let res = await analyzeAnswerKey(cfg, files, qs, { title });
+      // 한 장에 여러 과목이 있으면 어느 과목 부분을 쓸지 선생님이 확인
+      while (res.sections.length > 1) {
+        const sel = h('select', { value: res.used && res.sections.includes(res.used) ? res.used : res.sections[0] }, res.sections.map((n) => h('option', { value: n }, n)));
+        const nFound = res.found.filter((f) => Object.keys(f.key).length).length;
+        const ok = await dialog(h('div', null,
+          h('h2', null, '정답지에 여러 과목이 있습니다'),
+          h('p', null, `찾은 과목: ${res.sections.join(', ')}`),
+          h('p', null, 'AI가 고른 부분: ', h('b', null, res.used || '(알 수 없음)'), ` — ${qs.length}문항 중 ${nFound}문항의 정답을 찾음`),
+          res.sure ? null : h('p', { style: 'color:var(--warn)' }, `⚠ 시험 이름("${title}")에 꼭 맞는 과목을 찾지 못해 확실하지 않습니다. 아래에서 맞는 과목을 골라 주세요.`),
+          h('p', null, h('label', null, '이 시험의 과목 '), sel),
+          h('p', { class: 'muted small' }, '다른 과목을 고르면 그 부분만 다시 읽습니다(최대 1~2분).')),
+          [{ label: '취소', value: false }, { label: '이 과목으로 채우기', value: true, class: 'primary' }]);
+        if (!ok) { res = null; break; }
+        if (sel.value === res.used) break;
+        keyBtn.textContent = `"${sel.value}" 부분을 다시 읽는 중…`;
+        res = await analyzeAnswerKey(cfg, files, qs, { title, section: sel.value, parts: res.parts });
+        break;
+      }
+      if (!res) throw null;
+      const found = res.found;
+      if (!found.some((f) => Object.keys(f.key).length)) throw new Error(`"${res.used}" 부분에서 이 시험 문항의 정답을 찾지 못했습니다. 다른 과목을 골라 다시 시도해 주세요.`);
       let nKey = 0, nPts = 0;
       for (const f of found) {
         const q = qs[f.i];
@@ -574,10 +595,10 @@ async function editView(exam, body) {
       }
       mark(); paintList();
       const miss = qs.filter((q) => q.type !== 'essay' && !hasKey(q, q.key)).map((q) => q.label);
-      await alertBox(`${qs.length}문항 중 ${nKey}문항의 정답을 채웠습니다.` + (nPts ? ` (배점 ${nPts}개 포함)` : '')
+      await alertBox((res.used ? `정답지의 "${res.used}" 부분에서 ` : '') + `${qs.length}문항 중 ${nKey}문항의 정답을 채웠습니다.` + (nPts ? ` (배점 ${nPts}개 포함)` : '')
         + (miss.length ? `\n\n정답을 찾지 못한 문항: ${miss.join(', ')}` : '')
         + '\n\nAI가 잘못 읽었을 수 있으니 정답을 꼭 한 번 확인한 뒤 [저장]을 눌러 주세요.');
-    } catch (e) { await alertBox(e.message || String(e)); }
+    } catch (e) { if (e) await alertBox(e.message || String(e)); }
     keyBtn.disabled = false; keyBtn.textContent = '✅ 정답지 올려서 정답 채우기';
   });
   const nIn = h('input', { type: 'number', class: 'w80', min: 1, max: 100, placeholder: '20' });
