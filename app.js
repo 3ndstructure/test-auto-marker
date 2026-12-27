@@ -1,0 +1,774 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
+import {
+  getAuth, onAuthStateChanged, signInAnonymously, signInWithEmailAndPassword,
+  createUserWithEmailAndPassword, signOut, connectAuthEmulator
+} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
+import {
+  getDatabase, ref, get, set, update, remove, push, onValue, serverTimestamp, connectDatabaseEmulator
+} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js';
+import { firebaseConfig } from './firebase-config.js';
+import {
+  TYPES, ESSAY_SIZES, ESSAY_ROWS, CIRCLED, toList, isEmpty, hasKey, gradeStudent,
+  fmtAnswer, fmtKey, totalPoints
+} from './grading.js';
+import { analyzeExam } from './ai.js';
+
+// ───────────────────────── 공통 도구 ─────────────────────────
+const $app = document.getElementById('app');
+const $modal = document.getElementById('modal-root');
+const $toast = document.getElementById('toast');
+
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  const a = attrs || {};
+  const add = (k) => {
+    if (k == null || k === false) return;
+    if (Array.isArray(k)) k.forEach(add);
+    else e.appendChild(k instanceof Node ? k : document.createTextNode(String(k)));
+  };
+  kids.forEach(add);
+  for (const [k, v] of Object.entries(a)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'class') e.className = v;
+    else if (k === 'value') e.value = v;
+    else if (k === 'checked' || k === 'disabled') e[k] = !!v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  return e;
+}
+const put = (el, ...n) => el.replaceChildren(...n.flat().filter((x) => x != null && x !== false));
+function show(...nodes) { $app.replaceChildren(...nodes.flat().filter(Boolean)); }
+let toastTimer;
+function toast(msg) {
+  $toast.textContent = msg; $toast.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $toast.classList.remove('show'), 2600);
+}
+function dialog(body, buttons) {
+  return new Promise((resolve) => {
+    const close = (v) => { $modal.replaceChildren(); resolve(v); };
+    $modal.replaceChildren(h('div', { class: 'modal' },
+      typeof body === 'string' ? h('pre', null, body) : body,
+      h('div', { class: 'actions' }, buttons.map((b) => h('button', { class: b.class || '', onclick: () => close(b.value) }, b.label)))));
+  });
+}
+const confirmBox = (msg, okLabel = '확인', cls = 'primary') =>
+  dialog(msg, [{ label: '취소', value: false }, { label: okLabel, value: true, class: cls }]);
+const alertBox = (msg) => dialog(msg, [{ label: '확인', value: true, class: 'primary' }]);
+const errText = (e) => {
+  const m = (e && (e.code || e.message)) || String(e);
+  if (/PERMISSION_DENIED|permission_denied/i.test(m)) return '권한이 없습니다.';
+  if (/network/i.test(m)) return '인터넷 연결을 확인해 주세요.';
+  return m;
+};
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const LS = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) { /* 무시 */ } }
+};
+
+// ───────────────────────── Firebase 시작 ─────────────────────────
+if (!firebaseConfig || !firebaseConfig.apiKey || !firebaseConfig.databaseURL) {
+  show(h('div', { class: 'card' },
+    h('h2', null, '아직 Firebase 설정이 비어 있습니다'),
+    h('p', null, 'firebase-config.js 파일에 Firebase 콘솔의 설정값을 붙여 넣어야 앱이 동작합니다.'),
+    h('p', { class: 'muted' }, '"설치안내.md" 의 3단계를 따라 해 주세요. databaseURL 값이 없다면 Realtime Database를 먼저 만든 뒤 설정값을 다시 복사해야 합니다.')));
+  throw new Error('firebase-config.js 가 비어 있습니다');
+}
+const fbApp = initializeApp(firebaseConfig);
+const auth = getAuth(fbApp);
+const db = getDatabase(fbApp);
+if (firebaseConfig.__emulator) { // 개발·시험용
+  connectAuthEmulator(auth, firebaseConfig.__emulator.auth, { disableWarnings: true });
+  connectDatabaseEmulator(db, firebaseConfig.__emulator.dbHost, firebaseConfig.__emulator.dbPort);
+}
+const R = (p) => ref(db, p);
+const val = async (p) => (await get(R(p))).val();
+
+let unsubs = [];
+function listen(path, cb, onErr) { unsubs.push(onValue(R(path), (s) => cb(s.val()), onErr || (() => {}))); }
+function clearListeners() { unsubs.forEach((u) => u()); unsubs = []; }
+
+const isTeacherRoute = () => location.hash.startsWith('#teacher');
+let user = null;
+let routeToken = 0;
+function route() {
+  clearListeners(); $modal.replaceChildren(); routeToken++;
+  if (isTeacherRoute()) teacherStart(); else studentStart();
+}
+window.addEventListener('hashchange', route);
+onAuthStateChanged(auth, (u) => {
+  user = u;
+  if (!u) { signInAnonymously(auth).catch((e) => show(h('div', { class: 'card' }, h('h2', null, '접속하지 못했습니다'), h('p', null, errText(e)), h('p', { class: 'muted' }, 'Firebase 콘솔에서 Authentication → 로그인 방법 → "익명"을 사용 설정했는지 확인해 주세요.')))); return; }
+  route();
+});
+
+const sortStudents = (obj) => Object.entries(obj || {}).map(([id, s]) => ({ id, ...s })).sort((a, b) => (a.no || 0) - (b.no || 0));
+const sortExams = (obj) => Object.entries(obj || {}).map(([id, e]) => ({ id, ...e, questions: toList(e.questions) }))
+  .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || (b.createdAt || 0) - (a.createdAt || 0));
+
+// ═════════════════════════ 학생 화면 ═════════════════════════
+function studentStart() {
+  const sid = LS.get('studentId');
+  const token = routeToken;
+  listen('students', (obj) => {
+    if (token !== routeToken) return;
+    const students = sortStudents(obj);
+    const me = students.find((s) => s.id === sid);
+    clearListeners();
+    if (me) studentExamList(me); else studentPick(students);
+  }, (e) => show(h('div', { class: 'card' }, h('h2', null, '불러오지 못했습니다'), h('p', null, errText(e)))));
+}
+
+const teacherLink = () => h('p', { class: 'center small', style: 'margin-top:40px' }, h('a', { href: '#teacher', class: 'muted' }, '선생님용 화면'));
+
+function studentPick(students) {
+  show(
+    h('h1', null, '내 이름을 눌러 주세요'),
+    students.length
+      ? h('div', { class: 'name-grid', style: 'margin-top:16px' }, students.map((s) =>
+        h('button', {
+          onclick: async () => {
+            if (await confirmBox(`${s.no}번 ${s.name}\n\n본인이 맞나요?`, '네, 맞아요')) { LS.set('studentId', s.id); studentExamList(s); }
+          }
+        }, h('span', { class: 'no' }, s.no + '번'), s.name)))
+      : h('div', { class: 'card' }, h('p', null, '아직 학생 명단이 없습니다. 선생님께 알려 주세요.')),
+    teacherLink());
+}
+
+function studentExamList(me) {
+  clearListeners();
+  const token = routeToken;
+  const box = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
+  show(
+    h('div', { class: 'topbar' },
+      h('h1', null, `${me.no}번 ${me.name}`), h('span', { class: 'spacer' }),
+      h('button', { class: 'sm', onclick: async () => { if (await confirmBox('다른 학생으로 바꿀까요?', '바꾸기')) { LS.set('studentId', null); route(); } } }, '내가 아니에요')),
+    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, teacherLink());
+  let seq = 0;
+  listen('exams', async (obj) => {
+    const my = ++seq;
+    const open = sortExams(obj).filter((e) => e.status === 'open');
+    const subs = await Promise.all(open.map((e) => get(R(`subs/${e.id}/${me.id}`)).then((s) => ({ ok: true, v: s.val() }), () => ({ ok: false }))));
+    if (my !== seq || token !== routeToken) return;
+    if (!open.length) { box.replaceChildren(h('div', { class: 'card center' }, h('p', null, '지금 진행 중인 평가가 없습니다.'), h('p', { class: 'muted small' }, '선생님이 시험을 시작하면 여기에 나타납니다.'))); return; }
+    box.replaceChildren(...open.map((e, i) => {
+      const s = subs[i];
+      let badge, label = '답안 작성하기', cls = 'primary';
+      if (!s.ok) { badge = h('span', { class: 'badge bad' }, '다른 기기에서 사용 중'); label = null; }
+      else if (s.v && s.v.submitted) { badge = h('span', { class: 'badge open' }, '제출 완료'); label = '제출한 답안 보기'; cls = ''; }
+      else if (s.v) { badge = h('span', { class: 'badge warn' }, '작성 중 (아직 제출 안 함)'); label = '이어서 작성하기'; }
+      else badge = h('span', { class: 'badge' }, '아직 안 풀었어요');
+      return h('div', { class: 'card exam-item' },
+        h('div', null, h('div', { class: 'title' }, e.title), h('div', { class: 'muted small' }, `${e.questions.length}문항`), badge),
+        h('span', { class: 'spacer' }),
+        label ? h('button', { class: cls + ' big', onclick: () => studentSheet(me, e, s.v) }, label)
+          : h('span', { class: 'muted small' }, '선생님께 "기기 변경"을 요청하세요'));
+    }));
+  });
+}
+
+// 한 문항의 입력 칸. get()/set(v) 로 값을 읽고 씀. 교사의 정답 입력에도 같이 씀
+function answerInput(q, getv, setv, opts = {}) {
+  const t = q.type;
+  if (t === 'choice') {
+    const n = q.choices || 5;
+    const wrap = h('div', { class: 'choices' });
+    const paint = () => { const cur = toList(getv()).map(Number); [...wrap.children].forEach((b, i) => b.classList.toggle('on', cur.includes(i + 1))); };
+    for (let i = 1; i <= n; i++) {
+      wrap.appendChild(h('button', {
+        class: 'choice', type: 'button', 'aria-label': i + '번',
+        onclick: () => {
+          let cur = toList(getv()).filter((x) => x != null).map(Number);
+          if (cur.includes(i)) cur = cur.filter((x) => x !== i);
+          else cur = q.multi ? [...cur, i].sort() : [i];
+          setv(cur.length ? cur : null); paint();
+        }
+      }, String(i)));
+    }
+    paint();
+    return h('div', null, wrap, q.multi ? h('div', { class: 'muted small' }, '답을 모두 고르세요') : null);
+  }
+  if (t === 'ox') {
+    const wrap = h('div', { class: 'choices' });
+    const paint = () => [...wrap.children].forEach((b) => b.classList.toggle('on', b.textContent === getv()));
+    ['O', 'X'].forEach((c) => wrap.appendChild(h('button', { class: 'choice ox', type: 'button', onclick: () => { setv(getv() === c ? null : c); paint(); } }, c)));
+    paint();
+    return wrap;
+  }
+  if (t === 'fraction') {
+    const cur = () => ({ w: '', n: '', d: '', ...(getv() || {}) });
+    const mk = (k, ph) => h('input', {
+      type: 'text', inputmode: 'numeric', placeholder: ph, 'aria-label': ph, value: cur()[k], maxlength: 6,
+      oninput: (ev) => { const v = { ...cur(), [k]: ev.target.value.trim() }; setv(v.w || v.n || v.d ? v : null); }
+    });
+    return h('div', null,
+      h('div', { class: 'frac' }, mk('w', '자연수'), h('span', { class: 'stack' }, mk('n', '분자'), h('span', { class: 'bar' }), mk('d', '분모'))),
+      opts.teacher ? null : h('div', { class: 'muted small' }, '대분수가 아니면 왼쪽 칸은 비워 두세요. 답이 자연수이면 왼쪽 칸에만 쓰세요.'));
+  }
+  if (t === 'blanks') {
+    const n = q.blanks || 2;
+    const cur = () => toList(getv(), n).map((x) => x || '');
+    return h('div', { class: 'blanks' }, Array.from({ length: n }, (_, i) =>
+      h('div', { class: 'bl' }, h('span', null, `(${i + 1})`), h('input', {
+        type: 'text', class: 'short', value: cur()[i], autocomplete: 'off',
+        oninput: (ev) => { const v = cur(); v[i] = ev.target.value; setv(v.some((x) => x.trim()) ? v : null); }
+      }))));
+  }
+  if (t === 'essay') {
+    const counter = h('div', { class: 'count' });
+    const ta = h('textarea', {
+      rows: ESSAY_ROWS[q.size] || 7, value: getv() || '', placeholder: opts.teacher ? '모범 답안·채점 기준 (선택, 선생님만 봅니다)' : '여기에 답을 쓰세요',
+      oninput: (ev) => { setv(ev.target.value || null); counter.textContent = ev.target.value.length + '자'; }
+    });
+    counter.textContent = (getv() || '').length + '자';
+    return h('div', null, ta, counter);
+  }
+  const isNum = t === 'number';
+  return h('div', { class: 'row' },
+    h('input', {
+      type: 'text', class: isNum ? 'num' : 'short', inputmode: isNum ? 'decimal' : 'text', autocomplete: 'off', value: getv() || '',
+      oninput: (ev) => setv(ev.target.value || null)
+    }), isNum && q.unit ? h('span', null, q.unit) : null);
+}
+
+function studentSheet(me, exam, sub) {
+  clearListeners();
+  const path = `subs/${exam.id}/${me.id}`;
+  const answers = { ...((sub && sub.answers) || {}) };
+  let submitted = !!(sub && sub.submitted);
+  let allowWithdraw = !!exam.allowWithdraw;
+  let closed = false, dirty = false, saving = false, timer = null;
+  const state = h('span', { class: 'savestate' });
+  const setState = (t) => { state.textContent = t; };
+
+  async function save() {
+    if (closed) return false;
+    clearTimeout(timer); dirty = false; saving = true; setState('저장 중…');
+    try {
+      await set(R(path), { owner: user.uid, answers, submitted, updatedAt: serverTimestamp() });
+      setState(dirty ? '저장 중…' : '자동 저장됨'); return true;
+    } catch (e) {
+      setState('⚠ 저장 실패 — 인터넷을 확인하세요'); dirty = true; return false;
+    } finally { saving = false; }
+  }
+  const touch = () => { dirty = true; setState('저장 중…'); clearTimeout(timer); timer = setTimeout(save, 900); };
+
+  function render() {
+    const qEls = exam.questions.map((q, i) => h('div', { class: 'q', id: 'q' + i },
+      h('div', { class: 'qno' }, q.label || String(i + 1), h('small', null, TYPES[q.type] + (Number(q.points) ? ` · ${q.points}점` : ''))),
+      h('div', { class: 'qbody' }, answerInput(q, () => answers['q' + i], (v) => { if (v == null) delete answers['q' + i]; else answers['q' + i] = v; touch(); }))));
+    const locked = submitted || closed;
+    const bar = h('div', { class: 'submitbar' });
+    if (closed) bar.append(h('b', null, '시험이 끝났습니다. 답안은 저장되어 있습니다.'), h('button', { onclick: () => studentExamList(me) }, '돌아가기'));
+    else if (submitted) {
+      bar.append(h('b', { style: 'color:var(--ok)' }, '✔ 제출했습니다'));
+      if (allowWithdraw) bar.append(h('button', { class: 'danger', onclick: withdraw }, '제출 취소하고 고치기'));
+      else bar.append(h('span', { class: 'muted small' }, '이 시험은 제출 후 고칠 수 없습니다'));
+      bar.append(h('button', { onclick: () => studentExamList(me) }, '목록으로'));
+    } else bar.append(state, h('button', { class: 'ok big', onclick: submit }, '제출하기'));
+    show(
+      h('div', { class: 'topbar' }, h('h1', null, exam.title), h('span', { class: 'spacer' }), h('span', { class: 'badge' }, `${me.no}번 ${me.name}`)),
+      !locked ? h('p', { class: 'muted small' }, '답을 쓰면 자동으로 저장됩니다. 다 풀면 아래 [제출하기]를 누르세요.') : null,
+      h('div', { class: locked ? 'locked' : '' }, qEls),
+      !locked ? h('p', { class: 'center' }, h('button', { class: 'link', onclick: async () => { if (dirty) await save(); studentExamList(me); } }, '← 제출하지 않고 목록으로 (답은 저장됩니다)')) : null,
+      bar);
+    if (locked) $app.querySelectorAll('.locked input, .locked textarea').forEach((el) => { el.readOnly = true; el.tabIndex = -1; });
+  }
+
+  async function submit() {
+    const missing = exam.questions.map((q, i) => (isEmpty(q, answers['q' + i]) ? i : -1)).filter((i) => i >= 0);
+    document.querySelectorAll('.q').forEach((el, i) => el.classList.toggle('missing', missing.includes(i)));
+    const names = missing.map((i) => exam.questions[i].label || i + 1).join(', ');
+    const msg = (missing.length ? `아직 답을 쓰지 않은 문항이 있어요: ${names}\n\n그래도 ` : '') + '제출할까요?'
+      + (allowWithdraw ? '' : '\n\n※ 제출하면 다시 고칠 수 없습니다.');
+    if (!(await confirmBox(msg, '제출하기', 'ok'))) { if (missing.length) document.getElementById('q' + missing[0]).scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    submitted = true;
+    if (await save()) { render(); toast('제출했습니다'); window.scrollTo(0, 0); }
+    else { submitted = false; alertBox('제출하지 못했습니다. 인터넷 연결을 확인하고 다시 눌러 주세요.'); }
+  }
+  async function withdraw() {
+    if (!(await confirmBox('제출을 취소하고 답을 고칠까요?\n고친 뒤에는 꼭 다시 [제출하기]를 눌러야 합니다.', '제출 취소', 'danger'))) return;
+    submitted = false;
+    if (await save()) { render(); toast('제출을 취소했습니다. 고친 뒤 다시 제출하세요.'); }
+    else { submitted = true; alertBox('제출을 취소하지 못했습니다. 선생님이 제출 취소를 막았거나 시험이 끝났을 수 있습니다.'); }
+  }
+
+  render(); setState(sub ? '자동 저장됨' : '');
+  listen(`exams/${exam.id}`, (e) => {
+    const nowClosed = !e || e.status !== 'open';
+    const aw = !!(e && e.allowWithdraw);
+    if (nowClosed !== closed || aw !== allowWithdraw) {
+      if (nowClosed && !closed) clearTimeout(timer);
+      closed = nowClosed; allowWithdraw = aw; render();
+      if (closed) alertBox('선생님이 시험을 마무리했습니다.\n지금까지 쓴 답안은 저장되어 있습니다.');
+    }
+  });
+  // 선생님이 "초기화/제출 취소"를 하면 화면에 반영
+  listen(path, (v) => {
+    if (saving || dirty || closed) return;
+    const s = !!(v && v.submitted);
+    if (!v && Object.keys(answers).length) { for (const k of Object.keys(answers)) delete answers[k]; submitted = false; render(); alertBox('선생님이 답안을 초기화했습니다. 처음부터 다시 작성해 주세요.'); }
+    else if (v && s !== submitted) { submitted = s; render(); if (!s) alertBox('선생님이 제출을 취소했습니다. 답을 고친 뒤 다시 제출해 주세요.'); }
+  }, () => { if (!closed) { closed = true; render(); alertBox('이 답안지는 다른 기기로 옮겨졌습니다.'); } });
+  window.onbeforeunload = () => { if (dirty) save(); };
+}
+
+// ═════════════════════════ 교사 화면 ═════════════════════════
+const T = { tab: 'exams', examId: null, sub: 'edit' };
+
+async function teacherStart() {
+  const token = routeToken;
+  let teacherUid;
+  try { teacherUid = await val('meta/teacherUid'); } catch (e) { show(h('div', { class: 'card' }, h('p', null, errText(e)))); return; }
+  if (token !== routeToken) return;
+  if (user && !user.isAnonymous && teacherUid === user.uid) return teacherHome();
+  if (user && !user.isAnonymous && teacherUid && teacherUid !== user.uid) {
+    show(h('div', { class: 'card' }, h('h2', null, '교사 계정이 아닙니다'), h('p', null, '이 앱에 등록된 선생님 계정으로 로그인해 주세요.'), h('button', { onclick: () => signOut(auth) }, '로그아웃')));
+    return;
+  }
+  const first = !teacherUid;
+  const email = h('input', { type: 'email', class: 'w240', placeholder: '이메일', autocomplete: 'username' });
+  const pw = h('input', { type: 'password', class: 'w240', placeholder: first ? '비밀번호 (6자 이상)' : '비밀번호', autocomplete: first ? 'new-password' : 'current-password' });
+  const msg = h('p', { class: 'small', style: 'color:var(--bad)' });
+  const go = async () => {
+    msg.textContent = '';
+    try {
+      if (first) {
+        const cred = await createUserWithEmailAndPassword(auth, email.value.trim(), pw.value);
+        await set(R('meta/teacherUid'), cred.user.uid);
+        route();
+      } else await signInWithEmailAndPassword(auth, email.value.trim(), pw.value);
+    } catch (e) {
+      const c = e.code || '';
+      msg.textContent = /invalid-credential|wrong-password|user-not-found/.test(c) ? '이메일 또는 비밀번호가 맞지 않습니다.'
+        : /email-already-in-use/.test(c) ? '이미 가입된 이메일입니다.' : /weak-password/.test(c) ? '비밀번호는 6자 이상이어야 합니다.'
+          : /invalid-email/.test(c) ? '이메일 형식을 확인해 주세요.' : /operation-not-allowed/.test(c) ? 'Firebase 콘솔에서 "이메일/비밀번호" 로그인을 사용 설정해 주세요.' : errText(e);
+    }
+  };
+  pw.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  show(h('div', { class: 'card', style: 'max-width:420px;margin:60px auto' },
+    h('h2', null, first ? '선생님 계정 만들기 (처음 한 번)' : '선생님 로그인'),
+    first ? h('p', { class: 'muted small' }, '지금 만드는 계정이 이 앱의 유일한 교사 계정이 됩니다. 이메일은 실제로 쓰는 주소가 아니어도 되지만, 비밀번호를 잊으면 Firebase 콘솔에서 다시 설정해야 합니다.') : null,
+    h('p', null, email), h('p', null, pw), msg,
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: go }, first ? '계정 만들기' : '로그인'), h('a', { href: '#', class: 'muted small' }, '학생 화면으로'))));
+}
+
+function teacherShell(...content) {
+  const tabs = [['exams', '시험 관리'], ['students', '학생 명단'], ['summary', '종합 성적'], ['settings', '설정']];
+  show(
+    h('div', { class: 'topbar' }, h('h1', null, '선생님 화면'), h('span', { class: 'spacer' }),
+      h('a', { href: '#', class: 'small noprint' }, '학생 화면 보기'),
+      h('button', { class: 'sm', onclick: async () => { await signOut(auth); } }, '로그아웃')),
+    h('div', { class: 'tabs' }, tabs.map(([k, label]) => h('button', { class: T.tab === k && !T.examId ? 'on' : '', onclick: () => { T.tab = k; T.examId = null; teacherHome(); } }, label))),
+    ...content);
+}
+
+function teacherHome() {
+  clearListeners();
+  if (T.examId) return examPage();
+  if (T.tab === 'students') return studentsTab();
+  if (T.tab === 'summary') return summaryTab();
+  if (T.tab === 'settings') return settingsTab();
+  return examsTab();
+}
+
+const statusBadge = (s) => h('span', { class: 'badge ' + (s === 'open' ? 'open' : s === 'closed' ? 'closed' : '') }, s === 'open' ? '진행 중' : s === 'closed' ? '마감·채점 완료' : '준비 중');
+
+// ── 시험 목록 ──
+function examsTab() {
+  const list = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
+  const title = h('input', { type: 'text', class: 'w240', placeholder: '예: 수학 3단원 평가' });
+  const create = async () => {
+    const t = title.value.trim();
+    if (!t) { toast('시험 이름을 입력하세요'); return; }
+    const id = push(R('exams')).key;
+    await set(R(`exams/${id}`), { title: t, date: today(), status: 'draft', allowWithdraw: true, createdAt: Date.now() });
+    T.examId = id; T.sub = 'edit'; teacherHome();
+  };
+  title.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
+  teacherShell(
+    h('div', { class: 'card row' }, h('label', null, '새 시험'), title, h('button', { class: 'primary', onclick: create }, '만들기')),
+    list);
+  listen('exams', (obj) => {
+    const exams = sortExams(obj);
+    list.replaceChildren(...(exams.length ? exams.map((e) => h('div', { class: 'card exam-item' },
+      h('div', null, h('div', { class: 'title' }, e.title), h('div', { class: 'muted small' }, `${e.date || ''} · ${e.questions.length}문항 · 제출 취소 ${e.allowWithdraw ? '허용' : '금지'}`), statusBadge(e.status)),
+      h('span', { class: 'spacer' }),
+      h('button', { onclick: () => openExam(e.id, 'edit') }, '문항·정답'),
+      e.status === 'draft' ? h('button', { class: 'primary', onclick: () => startExam(e) }, '시험 시작') : null,
+      e.status === 'open' ? h('button', { class: 'primary', onclick: () => openExam(e.id, 'monitor') }, '진행 현황') : null,
+      e.status === 'closed' ? h('button', { class: 'primary', onclick: () => openExam(e.id, 'result') }, '채점 결과') : null,
+      h('button', { class: 'danger sm', onclick: () => deleteExam(e) }, '삭제')))
+      : [h('div', { class: 'card center muted' }, '아직 만든 시험이 없습니다. 위에서 새 시험을 만들어 보세요.')]));
+  });
+}
+function openExam(id, sub) { T.examId = id; T.sub = sub; teacherHome(); }
+async function startExam(e) {
+  if (!e.questions.length) { await alertBox('문항이 없습니다. 먼저 [문항·정답]에서 문항을 만들어 주세요.'); return; }
+  if (!(await confirmBox(`"${e.title}" 시험을 시작할까요?\n학생 화면의 "오늘의 평가"에 바로 나타납니다.`, '시험 시작'))) return;
+  await update(R(`exams/${e.id}`), { status: 'open', date: today() });
+  openExam(e.id, 'monitor');
+}
+async function deleteExam(e) {
+  if (!(await confirmBox(`"${e.title}" 시험을 삭제할까요?\n학생 답안과 채점 결과도 모두 지워지며 되돌릴 수 없습니다.`, '삭제', 'danger'))) return;
+  await update(R('/'), { [`exams/${e.id}`]: null, [`keys/${e.id}`]: null, [`subs/${e.id}`]: null, [`manual/${e.id}`]: null });
+  toast('삭제했습니다');
+}
+
+// ── 시험 한 개 화면 ──
+async function examPage() {
+  const id = T.examId;
+  const raw = await val(`exams/${id}`);
+  if (!raw) { T.examId = null; return teacherHome(); }
+  const exam = { id, ...raw, questions: toList(raw.questions) };
+  const subTabs = [['edit', '문항·정답'], ['monitor', '진행 현황'], ['result', '채점 결과']];
+  const body = h('div');
+  teacherShell(
+    h('div', { class: 'row' }, h('button', { class: 'sm noprint', onclick: () => { T.examId = null; teacherHome(); } }, '← 시험 목록'), h('h2', { style: 'margin:0' }, exam.title), statusBadge(exam.status)),
+    h('div', { class: 'tabs' }, subTabs.map(([k, label]) => h('button', { class: T.sub === k ? 'on' : '', onclick: () => { T.sub = k; teacherHome(); } }, label))),
+    body);
+  if (T.sub === 'monitor') monitorView(exam, body);
+  else if (T.sub === 'result') resultView(exam, body);
+  else editView(exam, body);
+}
+
+// ── 문항·정답 편집 ──
+async function editView(exam, body) {
+  const keys = toList(await val(`keys/${exam.id}`), exam.questions.length);
+  const qs = exam.questions.map((q, i) => ({ ...q, key: keys[i] && typeof keys[i] === 'object' ? { ...keys[i] } : {} }));
+  let title = exam.title, allowWithdraw = !!exam.allowWithdraw, dirty = false;
+  const listEl = h('div'), sumEl = h('span', { class: 'muted' });
+  const mark = () => { dirty = true; sumEl.textContent = `총 ${qs.length}문항 · ${totalPoints(qs)}점 · 저장 안 됨`; };
+  const defaults = (type) => ({ choice: { choices: 5, multi: false }, blanks: { blanks: 2 }, essay: { size: 'M' } }[type] || {});
+  const newQ = (type = 'choice') => ({ label: String(qs.length + 1), type, points: 1, ...defaults(type), key: {} });
+
+  function qRow(q, i) {
+    const ansBox = h('div', { class: 'ans' });
+    const paintAns = () => {
+      const k = q.key;
+      const parts = [h('b', { class: 'small' }, q.type === 'essay' ? '모범 답안' : '정답')];
+      if (q.type === 'essay') parts.push(h('div', { style: 'flex:1;min-width:240px' }, answerInput(q, () => k.model, (v) => { if (v) k.model = v; else delete k.model; mark(); }, { teacher: true })));
+      else {
+        parts.push(answerInput(q, () => k.a, (v) => { if (v == null) delete k.a; else k.a = v; mark(); }, { teacher: true }));
+        if (q.type === 'short' || q.type === 'number' || q.type === 'blanks') parts.push(h('span', { class: 'muted small' }, '여러 답을 인정하려면 | 로 구분 (예: 서울|서울특별시)'));
+        if (q.type === 'fraction') parts.push(h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: !!k.strict, onchange: (e) => { if (e.target.checked) k.strict = true; else delete k.strict; mark(); } }), ' 이 모양 그대로만 정답 (약분 안 한 답·가분수는 오답)'));
+      }
+      if (q.type === 'essay') parts.push(h('span', { class: 'muted small' }, '서술·논술형은 시험 마무리 후 채점 결과 화면에서 선생님이 점수를 입력합니다.'));
+      ansBox.replaceChildren(...parts);
+    };
+    paintAns();
+    const extra = h('span', { class: 'row' });
+    const paintExtra = () => {
+      const parts = [];
+      if (q.type === 'choice') parts.push(
+        h('label', { class: 'small' }, '보기 ', h('select', { value: String(q.choices || 5), onchange: (e) => { q.choices = +e.target.value; q.key.a = toList(q.key.a).filter((x) => x <= q.choices); mark(); paintAns(); } }, [2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => h('option', { value: n }, n + '개')))),
+        h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: !!q.multi, onchange: (e) => { q.multi = e.target.checked; if (!q.multi) q.key.a = toList(q.key.a).slice(0, 1); mark(); paintAns(); } }), ' 복수 정답'));
+      if (q.type === 'blanks') parts.push(h('label', { class: 'small' }, '칸 수 ', h('select', { value: String(q.blanks || 2), onchange: (e) => { q.blanks = +e.target.value; q.key.a = toList(q.key.a, q.blanks).map((x) => x || ''); mark(); paintAns(); } }, [2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => h('option', { value: n }, n + '칸')))));
+      if (q.type === 'essay') parts.push(h('label', { class: 'small' }, '답안 칸 크기 ', h('select', { value: q.size || 'M', onchange: (e) => { q.size = e.target.value; mark(); paintAns(); } }, Object.entries(ESSAY_SIZES).map(([k, v]) => h('option', { value: k }, v)))));
+      if (q.type === 'number') parts.push(h('label', { class: 'small' }, '단위 ', h('input', { type: 'text', class: 'w60', value: q.unit || '', placeholder: 'cm', oninput: (e) => { q.unit = e.target.value.trim(); mark(); } })));
+      extra.replaceChildren(...parts);
+    };
+    paintExtra();
+    return h('div', { class: 'qedit' },
+      h('div', { class: 'head' },
+        h('input', { type: 'text', class: 'w80', value: q.label, 'aria-label': '문항 번호', oninput: (e) => { q.label = e.target.value; mark(); } }),
+        h('select', { value: q.type, 'aria-label': '유형', onchange: (e) => { const t = e.target.value; ['choices', 'multi', 'blanks', 'size', 'unit'].forEach((k) => delete q[k]); Object.assign(q, { type: t }, defaults(t)); q.key = {}; mark(); paintExtra(); paintAns(); } },
+          Object.entries(TYPES).map(([k, v]) => h('option', { value: k }, v))),
+        extra, h('span', { class: 'spacer' }),
+        h('label', { class: 'small' }, '배점 ', h('input', { type: 'number', class: 'w80', min: 0, step: 'any', value: q.points, oninput: (e) => { q.points = e.target.value === '' ? 0 : Number(e.target.value); mark(); } })),
+        h('button', { class: 'sm', title: '위로', disabled: i === 0, onclick: () => { [qs[i - 1], qs[i]] = [qs[i], qs[i - 1]]; mark(); paintList(); } }, '↑'),
+        h('button', { class: 'sm', title: '아래로', disabled: i === qs.length - 1, onclick: () => { [qs[i + 1], qs[i]] = [qs[i], qs[i + 1]]; mark(); paintList(); } }, '↓'),
+        h('button', { class: 'sm danger', onclick: () => { qs.splice(i, 1); mark(); paintList(); } }, '삭제')),
+      ansBox);
+  }
+  function paintList() {
+    listEl.replaceChildren(...(qs.length ? qs.map(qRow) : [h('div', { class: 'card center muted' }, '문항이 없습니다. 위에서 시험지를 올리거나 문항 수를 입력해 만들어 보세요.')]));
+    sumEl.textContent = `총 ${qs.length}문항 · ${totalPoints(qs)}점` + (dirty ? ' · 저장 안 됨' : '');
+  }
+
+  async function save() {
+    const questions = qs.map(({ key, ...q }) => ({ ...q, label: String(q.label || '').trim() || '?', points: Number(q.points) || 0 }));
+    const keyList = qs.map((q) => ({ t: q.type, ...q.key }));
+    try {
+      await update(R('/'), { [`exams/${exam.id}/title`]: title.trim() || exam.title, [`exams/${exam.id}/allowWithdraw`]: allowWithdraw, [`exams/${exam.id}/questions`]: questions.length ? questions : null, [`keys/${exam.id}`]: keyList.length ? keyList : null });
+      dirty = false; exam.questions = questions; paintList(); toast('저장했습니다');
+      const noKey = qs.filter((q) => q.type !== 'essay' && !hasKey(q, q.key)).map((q) => q.label);
+      if (noKey.length) alertBox(`저장했습니다.\n\n정답이 아직 비어 있는 문항: ${noKey.join(', ')}\n정답이 없는 문항은 자동 채점되지 않습니다. (시험이 끝난 뒤에 입력해도 됩니다)`);
+      return true;
+    } catch (e) { alertBox('저장하지 못했습니다: ' + errText(e)); return false; }
+  }
+
+  // AI 분석
+  const fileIn = h('input', { type: 'file', accept: 'application/pdf,image/png,image/jpeg,image/webp', multiple: true, style: 'display:none' });
+  const aiBtn = h('button', { class: 'primary', onclick: () => fileIn.click() }, '📄 시험지 올려서 자동으로 만들기');
+  fileIn.addEventListener('change', async () => {
+    const files = [...fileIn.files]; fileIn.value = '';
+    if (!files.length) return;
+    if (qs.length && !(await confirmBox('지금 있는 문항을 지우고, 올린 시험지에 맞게 새로 만들까요?', '새로 만들기'))) return;
+    aiBtn.disabled = true; aiBtn.textContent = 'AI가 시험지를 읽는 중… (최대 1~2분)';
+    try {
+      const cfg = await val('private/ai');
+      const out = await analyzeExam(cfg, files);
+      qs.splice(0, qs.length, ...out.questions);
+      mark(); paintList();
+      const withKey = out.questions.filter((q) => hasKey(q, q.key)).length;
+      await alertBox(`${out.questions.length}문항을 찾았습니다.` + (withKey ? ` (정답 ${withKey}개 포함)` : '') + '\n\nAI가 잘못 읽었을 수 있으니 문항 수·유형·배점을 꼭 확인하고, 정답을 입력한 뒤 [저장]을 눌러 주세요.');
+    } catch (e) { await alertBox(e.message || String(e)); }
+    aiBtn.disabled = false; aiBtn.textContent = '📄 시험지 올려서 자동으로 만들기';
+  });
+  const nIn = h('input', { type: 'number', class: 'w80', min: 1, max: 100, placeholder: '20' });
+  const bulk = async () => {
+    const n = Math.min(100, parseInt(nIn.value, 10) || 0);
+    if (!n) { toast('문항 수를 입력하세요'); return; }
+    if (qs.length && !(await confirmBox('지금 있는 문항을 지우고 새로 만들까요?', '새로 만들기'))) return;
+    qs.splice(0, qs.length);
+    for (let i = 0; i < n; i++) qs.push(newQ('choice'));
+    mark(); paintList();
+  };
+  const spread = () => {
+    if (!qs.length) return;
+    const each = Math.floor((100 / qs.length) * 100) / 100;
+    qs.forEach((q) => { q.points = each; });
+    mark(); paintList();
+    if (Math.abs(each * qs.length - 100) > 0.001) toast(`문항당 ${each}점 (합계가 정확히 100점이 되지 않아요)`);
+  };
+
+  put(body, 
+    exam.status === 'open' ? h('div', { class: 'card', style: 'border-color:var(--warn)' }, '⚠ 지금 진행 중인 시험입니다. 문항을 추가·삭제하거나 순서를 바꾸면 학생이 이미 쓴 답과 어긋날 수 있습니다. (정답·배점 수정은 괜찮습니다)') : null,
+    h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('label', null, '시험 이름'), h('input', { type: 'text', class: 'w240', value: title, oninput: (e) => { title = e.target.value; mark(); } }),
+        h('label', null, h('input', { type: 'checkbox', checked: allowWithdraw, onchange: (e) => { allowWithdraw = e.target.checked; mark(); } }), ' 학생이 제출을 스스로 취소하고 고칠 수 있게 허용')),
+      h('hr', { style: 'border:none;border-top:1px solid var(--line);margin:14px 0' }),
+      h('div', { class: 'row' }, aiBtn, fileIn, h('span', { class: 'muted small' }, 'PDF 또는 사진 · 한글(HWP)은 PDF로 저장해서 올리세요')),
+      h('div', { class: 'row', style: 'margin-top:10px' }, h('span', null, '또는 직접:'), nIn, h('span', null, '문항'), h('button', { onclick: bulk }, '객관식으로 한꺼번에 만들기'), h('button', { onclick: spread }, '배점을 100점 만점으로 고르게'))),
+    listEl,
+    h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { onclick: () => { qs.push(newQ(qs.length ? qs[qs.length - 1].type : 'choice')); mark(); paintList(); } }, '+ 문항 추가'), h('span', { class: 'spacer' }), sumEl, h('button', { class: 'primary big', onclick: save }, '저장'),
+      exam.status === 'draft' ? h('button', { class: 'ok big', onclick: async () => { if (dirty && !(await save())) return; startExam({ ...exam, questions: qs }); } }, '저장하고 시험 시작') : null));
+  paintList();
+}
+
+// ── 진행 현황 ──
+async function monitorView(exam, body) {
+  const students = sortStudents(await val('students'));
+  const table = h('div'), stats = h('div');
+  const closeBtn = h('button', { class: 'ok big', onclick: finish }, '시험 마무리 및 채점');
+  async function finish() {
+    const subs = (await val(`subs/${exam.id}`)) || {};
+    const not = students.filter((s) => !(subs[s.id] && subs[s.id].submitted));
+    const msg = '시험을 마무리하고 채점할까요?\n학생들은 더 이상 답을 고칠 수 없게 됩니다.'
+      + (not.length ? `\n\n아직 제출하지 않은 학생 ${not.length}명: ${not.map((s) => s.name).join(', ')}\n(제출하지 않았더라도 그때까지 쓴 답은 저장되어 채점됩니다)` : '\n\n모든 학생이 제출했습니다.');
+    if (!(await confirmBox(msg, '마무리하고 채점', 'ok'))) return;
+    await update(R(`exams/${exam.id}`), { status: 'closed', closedAt: Date.now() });
+    openExam(exam.id, 'result');
+  }
+  const act = async (fn, okMsg) => { try { await fn(); toast(okMsg); } catch (e) { alertBox(errText(e)); } };
+  put(body, 
+    exam.status === 'draft' ? h('div', { class: 'card row' }, h('span', null, '아직 시작하지 않은 시험입니다.'), h('button', { class: 'primary', onclick: () => startExam(exam) }, '시험 시작')) : null,
+    exam.status === 'closed' ? h('div', { class: 'card row' }, h('span', null, '마감된 시험입니다.'), h('button', { onclick: async () => { if (await confirmBox('시험을 다시 열까요? 학생들이 다시 답을 쓰고 제출할 수 있게 됩니다.', '다시 열기')) { await update(R(`exams/${exam.id}`), { status: 'open' }); teacherHome(); } } }, '시험 다시 열기')) : null,
+    h('div', { class: 'card row' }, stats, h('span', { class: 'spacer' }), exam.status === 'open' ? closeBtn : null),
+    table,
+    h('p', { class: 'muted small' }, '기기 변경: 학생이 다른 태블릿으로 바꿔야 할 때 누르면, 쓰던 답을 그대로 새 기기에서 이어 씁니다. · 초기화: 그 학생의 답안을 완전히 지웁니다(이름을 잘못 고른 경우).'));
+  listen(`subs/${exam.id}`, (obj) => {
+    const subs = obj || {};
+    let nSub = 0, nDraft = 0;
+    const rows = students.map((s) => {
+      const v = subs[s.id];
+      const answered = v ? exam.questions.filter((q, i) => !isEmpty(q, (v.answers || {})['q' + i])).length : 0;
+      if (v && v.submitted) nSub++; else if (v) nDraft++;
+      const p = `subs/${exam.id}/${s.id}`;
+      return h('tr', null, h('td', null, s.no), h('td', { class: 'l' }, s.name),
+        h('td', null, v ? (v.submitted ? h('span', { class: 'badge open' }, '제출 완료') : h('span', { class: 'badge warn' }, '작성 중')) : h('span', { class: 'badge' }, '시작 전')),
+        h('td', null, v ? `${answered} / ${exam.questions.length}` : '-'),
+        h('td', null, v && v.updatedAt ? new Date(v.updatedAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }) : '-'),
+        h('td', { class: 'l noprint' }, v ? [
+          v.submitted ? h('button', { class: 'sm', onclick: () => act(() => update(R(p), { submitted: false }), '제출을 취소시켰습니다') }, '제출 취소시키기') : null, ' ',
+          h('button', { class: 'sm', onclick: () => act(() => update(R(p), { owner: '' }), '이제 다른 기기에서 이어 쓸 수 있습니다') }, '기기 변경'), ' ',
+          h('button', { class: 'sm danger', onclick: async () => { if (await confirmBox(`${s.name} 학생의 답안을 모두 지울까요?`, '초기화', 'danger')) act(() => remove(R(p)), '초기화했습니다'); } }, '초기화')] : null));
+    });
+    stats.replaceChildren(
+      h('span', { class: 'stat' }, h('b', { style: 'color:var(--ok)' }, nSub), ' 제출'),
+      h('span', { class: 'stat' }, h('b', { style: 'color:var(--warn)' }, nDraft), ' 작성 중'),
+      h('span', { class: 'stat' }, h('b', null, students.length - nSub - nDraft), ' 시작 전'));
+    table.replaceChildren(h('div', { class: 'tablewrap' }, h('table', null,
+      h('thead', null, h('tr', null, ['번호', '이름', '상태', '답한 문항', '마지막 저장', ''].map((t, i) => h('th', { class: i === 1 || i === 5 ? 'l' : '' }, t)))),
+      h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colspan: 6, class: 'muted' }, '학생 명단이 없습니다. [학생 명단] 탭에서 먼저 등록해 주세요.'))))));
+  });
+}
+
+// ── 채점 결과 ──
+function download(name, text) {
+  const a = h('a', { href: URL.createObjectURL(new Blob(['\ufeff' + text], { type: 'text/csv;charset=utf-8' })), download: name });
+  document.body.appendChild(a); a.click(); a.remove();
+}
+const csv = (rows) => rows.map((r) => r.map((c) => { const s = String(c == null ? '' : c); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
+
+async function resultView(exam, body) {
+  if (exam.status !== 'closed') {
+    put(body, h('div', { class: 'card' }, h('p', null, '시험을 마무리하면 이곳에 채점 결과가 정리됩니다.'),
+      exam.status === 'open' ? h('button', { class: 'primary', onclick: () => openExam(exam.id, 'monitor') }, '진행 현황으로 가서 마무리하기') : null));
+    return;
+  }
+  const [stuObj, subsObj, keyRaw, manObj] = await Promise.all([val('students'), val(`subs/${exam.id}`), val(`keys/${exam.id}`), val(`manual/${exam.id}`)]);
+  const students = sortStudents(stuObj), subs = subsObj || {}, manual = manObj || {};
+  const qs = exam.questions, keys = toList(keyRaw, qs.length);
+  const full = totalPoints(qs);
+  let mode = 'ox';
+  const out = h('div');
+  const noKey = qs.filter((q, i) => q.type !== 'essay' && !hasKey(q, keys[i])).map((q) => q.label);
+
+  const compute = () => students.map((s) => ({ s, sub: subs[s.id], g: gradeStudent(qs, keys, (subs[s.id] || {}).answers, manual[s.id]) }));
+
+  function paint() {
+    const rows = compute();
+    const took = rows.filter((r) => r.sub);
+    const pendingCnt = took.reduce((n, r) => n + r.g.pending, 0);
+    const avg = took.length ? Math.round((took.reduce((n, r) => n + r.g.total, 0) / took.length) * 10) / 10 : 0;
+    const cell = (r, i) => {
+      const it = r.g.items[i], q = qs[i];
+      if (!r.sub) return h('td', { class: 'muted' }, '');
+      if (mode === 'ans') return h('td', { class: 'wrap ' + (it.score == null ? 'p' : it.score >= it.pts && it.pts > 0 ? 'o' : it.score === 0 ? 'x' : '') }, fmtAnswer(q, (r.sub.answers || {})['q' + i]) || '−');
+      if (it.score == null) return h('td', { class: 'p', title: '선생님 채점 필요' }, '✎');
+      if (mode === 'score') return h('td', { class: it.score >= it.pts && it.pts > 0 ? 'o' : it.score === 0 ? 'x' : 'p' }, it.score);
+      if (it.empty && !it.manual) return h('td', { class: 'x' }, '−');
+      return h('td', { class: it.score >= it.pts && it.pts > 0 ? 'o' : it.score === 0 ? 'x' : 'p' }, it.score >= it.pts && it.pts > 0 ? '○' : it.score === 0 ? '×' : it.score);
+    };
+    const rate = qs.map((q, i) => {
+      const done = took.filter((r) => r.g.items[i].score != null);
+      if (!done.length || !(Number(q.points) > 0)) return '';
+      return Math.round((done.reduce((n, r) => n + r.g.items[i].score, 0) / (done.length * q.points)) * 100) + '%';
+    });
+    out.replaceChildren(
+      h('div', { class: 'card' },
+        h('span', { class: 'stat' }, h('b', null, took.length), ` / ${students.length}명 응시`),
+        h('span', { class: 'stat' }, '평균 ', h('b', null, avg), ` / ${full}점`),
+        pendingCnt ? h('span', { class: 'stat', style: 'color:var(--warn)' }, '✎ 선생님 채점 필요 ', h('b', null, pendingCnt), '건 — 학생 줄을 눌러 점수를 입력하세요') : h('span', { class: 'stat', style: 'color:var(--ok)' }, '채점 완료'),
+        noKey.length ? h('p', { class: 'small', style: 'color:var(--warn)' }, `정답이 입력되지 않아 자동 채점되지 않은 문항: ${noKey.join(', ')} → [문항·정답]에서 정답을 저장하면 바로 다시 채점됩니다.`) : null),
+      h('div', { class: 'row noprint', style: 'margin-bottom:8px' },
+        h('label', null, '표시 '), h('select', { value: mode, onchange: (e) => { mode = e.target.value; paint(); } }, h('option', { value: 'ox' }, '○ × 로 보기'), h('option', { value: 'score' }, '점수로 보기'), h('option', { value: 'ans' }, '학생이 쓴 답 보기')),
+        h('span', { class: 'spacer' }),
+        h('button', { onclick: () => exportCsv(rows) }, '엑셀용 파일(CSV) 내려받기'), h('button', { onclick: () => window.print() }, '인쇄')),
+      h('div', { class: 'tablewrap' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), qs.map((q) => h('th', { title: TYPES[q.type] }, q.label, h('div', { class: 'muted', style: 'font-weight:400' }, q.points))), h('th', null, '합계'), h('th', null, '제출'))),
+        h('tbody', null, rows.map((r) => h('tr', { class: 'clickable', onclick: () => detail(r) },
+          h('td', null, r.s.no), h('td', { class: 'l' }, r.s.name), qs.map((q, i) => cell(r, i)),
+          h('td', null, r.sub ? h('b', null, r.g.total + (r.g.pending ? '+✎' : '')) : h('span', { class: 'muted' }, '미응시')),
+          h('td', null, r.sub ? (r.sub.submitted ? '제출' : h('span', { class: 'badge warn' }, '미제출')) : '')))),
+        h('tfoot', null,
+          h('tr', null, h('td', { colspan: 2 }, '정답'), qs.map((q, i) => h('td', { class: 'wrap', style: 'text-align:center' }, q.type === 'essay' ? '서술' : fmtKey(q, keys[i]) || '?')), h('td', null, full), h('td')),
+          h('tr', null, h('td', { colspan: 2 }, '정답률'), rate.map((x) => h('td', null, x)), h('td', null, avg), h('td'))))),
+      h('p', { class: 'muted small noprint' }, '학생 줄을 누르면 그 학생의 답안을 자세히 보고 점수를 고칠 수 있습니다. "미제출"은 제출 버튼을 누르지 않았지만 저장된 답으로 채점한 경우입니다.'));
+  }
+
+  function exportCsv(rows) {
+    const head = ['번호', '이름', ...qs.map((q) => q.label), '합계', '만점', '제출'];
+    const sc = rows.map((r) => [r.s.no, r.s.name, ...r.g.items.map((it) => (r.sub ? (it.score == null ? '채점필요' : it.score) : '')), r.sub ? r.g.total : '', full, r.sub ? (r.sub.submitted ? '제출' : '미제출') : '미응시']);
+    const an = rows.map((r) => [r.s.no, r.s.name, ...qs.map((q, i) => (r.sub ? fmtAnswer(q, (r.sub.answers || {})['q' + i]) : '')), '', '', '']);
+    download(`${exam.title}_채점결과.csv`, csv([[exam.title, exam.date || ''], [], ['[점수]'], head, ['', '배점', ...qs.map((q) => q.points), full], ...sc, [], ['[학생이 쓴 답]'], head, ['', '정답', ...qs.map((q, i) => fmtKey(q, keys[i]))], ...an]));
+  }
+
+  async function detail(r) {
+    if (!r.sub) { toast('응시하지 않은 학생입니다'); return; }
+    const man = { ...(manual[r.s.id] || {}) };
+    const rowsEl = qs.map((q, i) => {
+      const it = r.g.items[i], a = (r.sub.answers || {})['q' + i];
+      const inp = h('input', {
+        type: 'number', class: 'w80', min: 0, max: q.points, step: 'any', value: it.score == null ? '' : it.score, placeholder: '점수',
+        oninput: (e) => { if (e.target.value === '') delete man['q' + i]; else man['q' + i] = Number(e.target.value); }
+      });
+      return h('tr', null, h('td', null, h('b', null, q.label), h('div', { class: 'muted small' }, TYPES[q.type])),
+        h('td', { class: 'wrap', style: 'max-width:none;white-space:pre-wrap' }, fmtAnswer(q, a) || h('span', { class: 'muted' }, '(답 없음)')),
+        h('td', { class: 'wrap', style: 'white-space:pre-wrap' }, fmtKey(q, keys[i]) || h('span', { class: 'muted' }, '-')),
+        h('td', null, inp, h('span', { class: 'muted small' }, ` / ${q.points}`), it.auto === null && !it.manual && !it.empty ? h('div', { class: 'small', style: 'color:var(--warn)' }, '채점 필요') : null));
+    });
+    const ok = await dialog(h('div', null, h('h2', null, `${r.s.no}번 ${r.s.name}`),
+      h('p', { class: 'muted small' }, '점수 칸을 고치면 자동 채점 결과 대신 그 점수가 반영됩니다. (부분 점수 가능)'),
+      h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['문항', '학생 답', '정답/모범답안', '점수'].map((t) => h('th', null, t)))), h('tbody', null, rowsEl)))),
+      [{ label: '닫기', value: false }, { label: '점수 저장', value: true, class: 'primary' }]);
+    if (!ok) return;
+    // 자동 채점과 같은 점수는 굳이 저장하지 않음
+    qs.forEach((q, i) => {
+      const k = 'q' + i; if (man[k] == null) return;
+      const auto = gradeStudent([q], [keys[i]], { q0: (r.sub.answers || {})[k] }, null).items[0].score;
+      if (auto != null && auto === man[k]) delete man[k];
+    });
+    try { await set(R(`manual/${exam.id}/${r.s.id}`), Object.keys(man).length ? man : null); manual[r.s.id] = man; paint(); toast('저장했습니다'); }
+    catch (e) { alertBox(errText(e)); }
+  }
+  put(body, out);
+  paint();
+}
+
+// ── 학생 명단 ──
+async function studentsTab() {
+  const students = sortStudents(await val('students'));
+  const ta = h('textarea', { rows: Math.max(10, students.length + 2), placeholder: '한 줄에 한 명씩 이름을 적으세요.\n예)\n김가은\n박도윤\n이서준', value: students.map((s) => s.name).join('\n') });
+  const save = async () => {
+    const names = ta.value.split('\n').map((s) => s.trim());
+    while (names.length && !names[names.length - 1]) names.pop();
+    const upd = {};
+    names.forEach((name, i) => {
+      const old = students[i];
+      if (!name) { if (old) upd[`students/${old.id}`] = null; return; }
+      upd[`students/${old ? old.id : push(R('students')).key}`] = { no: i + 1, name };
+    });
+    students.slice(names.length).forEach((s) => { upd[`students/${s.id}`] = null; });
+    const removed = Object.values(upd).filter((v) => v === null).length;
+    if (removed && !(await confirmBox(`${removed}명이 명단에서 빠집니다. 계속할까요?\n(빠진 학생의 지난 시험 답안은 결과 표에 더 이상 나타나지 않습니다)`, '저장'))) return;
+    try { if (Object.keys(upd).length) await update(R('/'), upd); toast('명단을 저장했습니다'); teacherHome(); } catch (e) { alertBox(errText(e)); }
+  };
+  teacherShell(h('div', { class: 'card' },
+    h('h2', null, '학생 명단'),
+    h('p', { class: 'muted small' }, '한 줄에 한 명씩, 번호 순서대로 적으면 위에서부터 1번, 2번… 이 됩니다. 엑셀의 이름 열을 복사해 붙여 넣어도 됩니다. 이름을 고칠 때는 그 줄에서 고치세요(줄 순서가 곧 번호입니다). 전출 학생은 줄을 비워 두면 다른 학생 번호가 바뀌지 않습니다.'),
+    ta, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: save }, '명단 저장'), h('span', { class: 'muted' }, `현재 ${students.length}명`))));
+}
+
+// ── 종합 성적 ──
+async function summaryTab() {
+  teacherShell(h('p', { class: 'muted' }, '불러오는 중…'));
+  const [stuObj, exObj, subsAll, keysAll, manAll] = await Promise.all([val('students'), val('exams'), val('subs'), val('keys'), val('manual')]);
+  const students = sortStudents(stuObj);
+  const exams = sortExams(exObj).filter((e) => e.status === 'closed').reverse();
+  const cols = exams.map((e) => {
+    const keys = toList((keysAll || {})[e.id], e.questions.length);
+    return { e, full: totalPoints(e.questions), by: Object.fromEntries(students.map((s) => { const sub = ((subsAll || {})[e.id] || {})[s.id]; return [s.id, sub ? gradeStudent(e.questions, keys, sub.answers, ((manAll || {})[e.id] || {})[s.id]) : null]; })) };
+  });
+  const text = (g) => (g ? g.total + (g.pending ? '+✎' : '') : '');
+  teacherShell(
+    h('div', { class: 'row noprint' }, h('h2', { style: 'margin:0' }, '종합 성적 (마감된 시험)'), h('span', { class: 'spacer' }),
+      h('button', { onclick: () => download('종합성적.csv', csv([['번호', '이름', ...cols.map((c) => `${c.e.title}(${c.full})`)], ...students.map((s) => [s.no, s.name, ...cols.map((c) => text(c.by[s.id]))])])) }, '엑셀용 파일(CSV) 내려받기'),
+      h('button', { onclick: () => window.print() }, '인쇄')),
+    cols.length ? h('div', { class: 'tablewrap', style: 'margin-top:10px' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), cols.map((c) => h('th', null, c.e.title, h('div', { class: 'muted', style: 'font-weight:400' }, `${c.e.date || ''} · ${c.full}점`))))),
+      h('tbody', null, students.map((s) => h('tr', null, h('td', null, s.no), h('td', { class: 'l' }, s.name), cols.map((c) => h('td', { class: c.by[s.id] && c.by[s.id].pending ? 'p' : '' }, text(c.by[s.id]) || h('span', { class: 'muted' }, '미응시')))))),
+      h('tfoot', null, h('tr', null, h('td', { colspan: 2 }, '평균'), cols.map((c) => { const g = Object.values(c.by).filter(Boolean); return h('td', null, g.length ? Math.round((g.reduce((n, x) => n + x.total, 0) / g.length) * 10) / 10 : ''); })))))
+      : h('div', { class: 'card center muted' }, '아직 마감된 시험이 없습니다.'),
+    h('p', { class: 'muted small' }, '✎ 표시는 서술·논술형 등 선생님이 아직 채점하지 않은 문항이 있다는 뜻입니다.'));
+}
+
+// ── 설정 ──
+async function settingsTab() {
+  const cfg = (await val('private/ai')) || { provider: 'gemini', key: '', model: '' };
+  const prov = h('select', { value: cfg.provider || 'gemini' }, h('option', { value: 'gemini' }, 'Google Gemini (무료 키 발급 가능)'), h('option', { value: 'claude' }, 'Anthropic Claude (유료)'));
+  const key = h('input', { type: 'password', class: 'wfull', value: cfg.key || '', placeholder: 'API 키를 붙여 넣으세요', autocomplete: 'off' });
+  const model = h('input', { type: 'text', class: 'w240', value: cfg.model || '', placeholder: '비워 두면 자동 선택' });
+  const help = h('p', { class: 'muted small' });
+  const paintHelp = () => {
+    help.textContent = prov.value === 'gemini'
+      ? 'Google AI Studio(aistudio.google.com) → "Get API key"에서 무료로 키를 만들 수 있습니다. 무료 등급은 하루 사용량 제한이 있고, 올린 내용이 Google의 서비스 개선에 쓰일 수 있습니다.'
+      : 'Claude Console(platform.claude.com)에서 결제 수단 등록 후 API 키를 만듭니다. 시험지 1장 분석에 보통 수십~수백 원 정도가 듭니다. 모델을 비워 두면 claude-opus-5-6 을 씁니다.';
+  };
+  prov.addEventListener('change', paintHelp); paintHelp();
+  teacherShell(h('div', { class: 'card' },
+    h('h2', null, '시험지 자동 분석(AI) 설정'),
+    h('p', { class: 'muted small' }, '시험지 파일을 올리면 AI가 문항 수와 문항 유형을 읽어 답안지를 만들어 줍니다. 이 기능을 쓰려면 AI 서비스의 키가 필요합니다. 키가 없어도 문항을 직접 만들어 앱의 나머지 기능은 모두 쓸 수 있습니다.'),
+    h('p', null, h('label', null, 'AI 서비스 '), prov), help,
+    h('p', null, h('label', null, 'API 키'), key),
+    h('p', null, h('label', null, '모델 이름(선택) '), model),
+    h('p', { class: 'muted small' }, '키는 선생님 계정으로만 읽을 수 있는 곳에 저장되며 학생 화면에서는 볼 수 없습니다. 시험지에 학생 개인정보가 없는지 확인하고 올려 주세요.'),
+    h('button', {
+      class: 'primary', onclick: async () => {
+        try { await set(R('private/ai'), { provider: prov.value, key: key.value.trim(), model: model.value.trim() }); toast('저장했습니다'); } catch (e) { alertBox(errText(e)); }
+      }
+    }, '저장')));
+}

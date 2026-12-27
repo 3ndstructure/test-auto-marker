@@ -1,0 +1,42 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "meta": {
+      "teacherUid": {
+        ".read": "auth != null",
+        ".write": "!data.exists() && auth != null && auth.token.firebase.sign_in_provider === 'password' && newData.val() === auth.uid"
+      }
+    },
+    "students": {
+      ".read": "auth != null",
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid"
+    },
+    "exams": {
+      ".read": "auth != null",
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid"
+    },
+    "keys": {
+      ".read": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid"
+    },
+    "manual": {
+      ".read": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid"
+    },
+    "private": {
+      ".read": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid"
+    },
+    "subs": {
+      ".read": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
+      ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
+      "$exam": {
+        "$student": {
+          ".read": "auth != null && (!data.exists() || data.child('owner').val() === '' || data.child('owner').val() === auth.uid)",
+          ".write": "auth != null && root.child('exams/' + $exam + '/status').val() === 'open' && root.child('students/' + $student).exists() && newData.exists() && newData.child('owner').val() === auth.uid && (!data.exists() || data.child('owner').val() === '' || data.child('owner').val() === auth.uid) && (data.child('submitted').val() !== true || root.child('exams/' + $exam + '/allowWithdraw').val() === true)"
+        }
+      }
+    }
+  }
+}

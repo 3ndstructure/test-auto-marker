@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>우리 반 답안지</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app"><p class="center muted" style="margin-top:30vh">불러오는 중…</p></div>
+<div id="modal-root"></div>
+<div id="toast"></div>
+<script>
+  window.addEventListener('error', function (e) {
+    var a = document.getElementById('app');
+    if (a && a.textContent.indexOf('불러오는 중') >= 0) {
+      a.innerHTML = '<div class="card" style="margin:40px auto;max-width:560px"><h2>앱을 시작하지 못했습니다</h2><p>인터넷 연결을 확인하고 새로고침 해 주세요. 계속 안 되면 firebase-config.js 파일의 내용을 다시 확인해 주세요.</p><p class="muted" id="errtext"></p></div>';
+      document.getElementById('errtext').textContent = (e && e.message) || '';
+    }
+  }, true);
+</script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

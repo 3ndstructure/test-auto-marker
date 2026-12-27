@@ -1,0 +1,158 @@
+// 시험지(PDF·사진)를 AI에게 보여 주고 문항 구성을 받아 오는 부분.
+// 교사 화면에서만 쓰이며, API 키는 교사만 읽을 수 있는 곳에 저장됩니다.
+
+const PROMPT = `당신은 한국 학교 시험지를 분석해 "온라인 답안지"의 구성을 만드는 도우미입니다.
+첨부한 시험지를 처음부터 끝까지 읽고, 학생이 답을 적어야 하는 모든 문항을 순서대로 찾아 주세요.
+
+각 문항의 type 은 아래 중 하나로 정합니다.
+- "choice": 보기 번호(①②③…)를 고르는 객관식. choices 에 보기 개수(보통 4 또는 5), "모두 고르시오/2개 고르시오"처럼 답이 여러 개면 multi 를 true 로.
+- "ox": O/X(참/거짓)로 답하는 문항.
+- "number": 답이 숫자 하나(정수·소수)인 문항. 단위가 정해져 있으면 unit 에 적습니다(예: "cm", "개").
+- "fraction": 답이 분수 또는 대분수인 문항.
+- "short": 낱말·구절·식 등 한 줄로 짧게 쓰는 단답형.
+- "blanks": 한 문항 안에 써야 할 답 칸이 2개 이상인 문항(㉠, ㉡ / (1), (2) 등). blanks 에 칸 수.
+- "essay": 문장이나 글로 풀이·이유·생각을 써야 하는 서술형·논술형. size 는 예상 답 길이에 따라
+  "S"(한두 문장), "M"(한 문단, 풀이 과정 쓰기), "L"(여러 문단의 긴 논술) 중 하나.
+
+규칙:
+- label 은 시험지에 적힌 문항 번호 그대로("1", "2", "서술형 1", "3-(1)" 등). 소문항이 서로 다른 유형이면 따로 나눕니다.
+- points 는 시험지에 배점이 적혀 있을 때만 숫자로, 없으면 null.
+- 시험지에 정답(정답표·해설)이 함께 들어 있을 때만 answer 를 채우고, 없으면 null 로 둡니다. 직접 풀어서 추측하지 마세요.
+  answer 형식: choice → 정답 번호 배열 [3] / ox → "O" 또는 "X" / number·short → 문자열 /
+  fraction → {"w":"대분수의 자연수 부분 또는 빈 문자열","n":"분자","d":"분모"} / blanks → 문자열 배열 / essay → 모범 답안 문자열.
+
+아래 JSON 한 개만 출력하세요. 설명이나 코드블록 표시는 쓰지 않습니다.
+{"title":"시험지 제목 또는 과목명","questions":[{"label":"1","type":"choice","choices":5,"multi":false,"blanks":null,"size":null,"unit":null,"points":null,"answer":null}]}`;
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1]);
+    r.onerror = () => reject(new Error('파일을 읽지 못했습니다.'));
+    r.readAsDataURL(file);
+  });
+}
+
+function extractJson(text) {
+  const s = String(text || '');
+  const a = s.indexOf('{'), b = s.lastIndexOf('}');
+  if (a < 0 || b <= a) throw new Error('AI 응답에서 문항 정보를 찾지 못했습니다. 다시 시도해 주세요.');
+  try { return JSON.parse(s.slice(a, b + 1)); }
+  catch (e) { throw new Error('AI 응답을 해석하지 못했습니다. 다시 시도해 주세요.'); }
+}
+
+async function httpError(res, who) {
+  let msg = '';
+  try { const j = await res.json(); msg = (j.error && (j.error.message || j.error.type)) || ''; } catch (e) { /* 본문 없음 */ }
+  if (res.status === 401 || res.status === 403) return new Error(`${who} API 키가 올바르지 않거나 권한이 없습니다. 설정 탭에서 키를 확인해 주세요. ${msg}`);
+  if (res.status === 429) return new Error(`${who} 사용 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요. ${msg}`);
+  return new Error(`${who} 요청 실패 (${res.status}). ${msg}`);
+}
+
+async function callClaude(cfg, parts) {
+  const content = parts.map((p) => p.mime === 'application/pdf'
+    ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: p.data } }
+    : { type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } });
+  content.push({ type: 'text', text: PROMPT });
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': cfg.key,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true'
+    },
+    body: JSON.stringify({ model: cfg.model || 'claude-opus-5-6', max_tokens: 16000, messages: [{ role: 'user', content }] })
+  });
+  if (!res.ok) throw await httpError(res, 'Claude');
+  const j = await res.json();
+  if (j.stop_reason === 'refusal') throw new Error('AI가 이 파일의 분석을 거절했습니다.');
+  if (j.stop_reason === 'max_tokens') throw new Error('시험지가 너무 길어 분석이 중간에 끊겼습니다. 파일을 나누어 올려 주세요.');
+  return (j.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+}
+
+async function pickGeminiModel(key) {
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } });
+  if (!res.ok) throw await httpError(res, 'Gemini');
+  const j = await res.json();
+  const names = (j.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => String(m.name).replace(/^models\//, ''))
+    .filter((n) => /^gemini/.test(n) && !/(image|tts|audio|live|embedding|robotics|computer)/.test(n));
+  const prefer = ['gemini-flash-latest', 'gemini-pro-latest'];
+  for (const p of prefer) if (names.includes(p)) return p;
+  const flash = names.filter((n) => /flash/.test(n) && !/lite/.test(n)).sort().reverse();
+  if (flash.length) return flash[0];
+  if (names.length) return names.sort().reverse()[0];
+  throw new Error('이 키로 사용할 수 있는 Gemini 모델을 찾지 못했습니다.');
+}
+
+async function callGemini(cfg, parts) {
+  const model = cfg.model || await pickGeminiModel(cfg.key);
+  const body = {
+    contents: [{ role: 'user', parts: [...parts.map((p) => ({ inline_data: { mime_type: p.mime, data: p.data } })), { text: PROMPT }] }],
+    generationConfig: { responseMimeType: 'application/json' }
+  };
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': cfg.key },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) throw await httpError(res, 'Gemini');
+  const j = await res.json();
+  const cand = (j.candidates || [])[0];
+  const text = cand && cand.content && (cand.content.parts || []).map((p) => p.text || '').join('');
+  if (!text) throw new Error('AI가 답을 돌려주지 않았습니다. 다시 시도해 주세요.');
+  return text;
+}
+
+const ALLOWED = ['choice', 'ox', 'short', 'number', 'fraction', 'blanks', 'essay'];
+
+// AI 응답을 앱의 문항 형식으로 정리 (이상한 값은 안전한 기본값으로)
+export function normalizeAnalysis(raw) {
+  const list = Array.isArray(raw.questions) ? raw.questions : [];
+  const questions = list.map((r, i) => {
+    const type = ALLOWED.includes(r.type) ? r.type : 'short';
+    const q = { label: String(r.label == null || r.label === '' ? i + 1 : r.label).slice(0, 20), type, points: Number(r.points) > 0 ? Number(r.points) : 1 };
+    const key = {};
+    if (type === 'choice') {
+      q.choices = Math.min(10, Math.max(2, parseInt(r.choices, 10) || 5));
+      q.multi = !!r.multi;
+      if (Array.isArray(r.answer)) key.a = r.answer.map(Number).filter((n) => n >= 1 && n <= q.choices);
+    } else if (type === 'ox') {
+      if (r.answer === 'O' || r.answer === 'X') key.a = r.answer;
+    } else if (type === 'fraction') {
+      if (r.answer && typeof r.answer === 'object') key.a = { w: String(r.answer.w || ''), n: String(r.answer.n || ''), d: String(r.answer.d || '') };
+    } else if (type === 'blanks') {
+      q.blanks = Math.min(10, Math.max(2, parseInt(r.blanks, 10) || 2));
+      if (Array.isArray(r.answer)) key.a = r.answer.slice(0, q.blanks).map((x) => String(x == null ? '' : x));
+    } else if (type === 'essay') {
+      q.size = ['S', 'M', 'L'].includes(r.size) ? r.size : 'M';
+      if (typeof r.answer === 'string') key.model = r.answer;
+    } else {
+      if (type === 'number' && r.unit) q.unit = String(r.unit).slice(0, 10);
+      if (r.answer != null && typeof r.answer !== 'object') key.a = String(r.answer);
+    }
+    return { ...q, key };
+  });
+  return { title: typeof raw.title === 'string' ? raw.title.slice(0, 60) : '', questions };
+}
+
+export async function analyzeExam(cfg, files) {
+  if (!cfg || !cfg.key) throw new Error('AI 키가 없습니다. "설정" 탭에서 먼저 키를 등록해 주세요.');
+  const parts = [];
+  let bytes = 0;
+  for (const f of files) {
+    const mime = f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : '');
+    if (!/^(application\/pdf|image\/(png|jpeg|webp|gif))$/.test(mime)) {
+      throw new Error(`"${f.name}" 은(는) 지원하지 않는 형식입니다. PDF 또는 사진(JPG·PNG)으로 올려 주세요. 한글(HWP) 파일은 한글에서 "PDF로 저장" 후 올리면 됩니다.`);
+    }
+    bytes += f.size;
+    parts.push({ mime, data: await fileToBase64(f) });
+  }
+  if (bytes > 14 * 1024 * 1024) throw new Error('파일이 너무 큽니다(합계 14MB 이하). 쪽수를 나누거나 사진 크기를 줄여 주세요.');
+  const text = cfg.provider === 'claude' ? await callClaude(cfg, parts) : await callGemini(cfg, parts);
+  const out = normalizeAnalysis(extractJson(text));
+  if (!out.questions.length) throw new Error('시험지에서 문항을 찾지 못했습니다. 파일이 선명한지 확인해 주세요.');
+  return out;
+}
