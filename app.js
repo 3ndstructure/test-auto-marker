@@ -152,8 +152,35 @@ function studentStart() {
     if (token !== routeToken) return;
     const me = students.find((s) => s.id === sid);
     clearListeners();
-    if (me) studentExamList(me); else studentPick(students);
+    if (me && (await enterAs(me))) { if (token === routeToken) studentExamList(me); return; }
+    if (token !== routeToken) return;
+    if (me) LS.set('studentId', null);
+    studentPick(students);
   }, (e) => show(h('div', { class: 'card' }, h('h2', null, '불러오지 못했습니다'), h('p', null, errText(e)))));
+}
+
+// 학생 확인: "이 기기(로그인)는 ○번 학생" 이라는 표시(claims)를 남깁니다.
+// 비밀번호가 있는 학생은 비밀번호가 맞아야만 Firebase가 이 표시를 받아 줍니다(규칙에서 검사).
+async function tryClaim(sid, pin) { try { await set(R(`claims/${user.uid}`), { sid, pin: pin || '' }); return true; } catch (e) { return false; } }
+async function askPin(s) {
+  let msg = '';
+  for (;;) {
+    const inp = h('input', { type: 'password', inputmode: 'numeric', class: 'short', autocomplete: 'off', placeholder: '비밀번호', 'aria-label': '비밀번호' });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') $modal.querySelector('button.primary').click(); });
+    setTimeout(() => inp.focus(), 50);
+    const ok = await dialog(h('div', null, h('h2', null, s.label), h('p', null, '내 비밀번호를 입력하세요.'), msg ? h('p', { style: 'color:var(--bad)' }, msg) : null, inp),
+      [{ label: '취소', value: false }, { label: '확인', value: true, class: 'primary' }]);
+    if (!ok) return false;
+    if (await tryClaim(s.id, inp.value.trim())) return true;
+    msg = '비밀번호가 맞지 않습니다. 다시 입력해 주세요. (계속 안 되면 선생님께 물어보세요)';
+  }
+}
+async function enterAs(s) {
+  if (!s.p && (await tryClaim(s.id, ''))) return true;
+  let c = null;
+  try { c = await val(`claims/${user.uid}`); } catch (e) { /* 없음 */ }
+  if (c && c.sid === s.id && c.pin && (await tryClaim(s.id, c.pin))) return true; // 이 기기에서 이미 확인한 학생
+  return askPin(s);
 }
 
 const teacherLink = () => h('p', { class: 'center small', style: 'margin-top:40px' }, h('a', { href: '#teacher', class: 'muted' }, '선생님용 화면'));
@@ -165,7 +192,8 @@ function studentPick(students) {
       ? h('div', { class: 'name-grid', style: 'margin-top:16px' }, students.map((s) =>
         h('button', {
           onclick: async () => {
-            if (await confirmBox(`${s.label}\n\n본인이 맞나요?`, '네, 맞아요')) { LS.set('studentId', s.id); studentExamList(s); }
+            if (!s.p && !(await confirmBox(`${s.label}\n\n본인이 맞나요?`, '네, 맞아요'))) return;
+            if (await enterAs(s)) { LS.set('studentId', s.id); studentExamList(s); }
           }
         }, s.named ? h('span', { class: 'no' }, s.no + '번') : null, s.name)))
       : h('div', { class: 'card' }, h('p', null, '아직 학생 명단이 없습니다. 선생님께 알려 주세요.')),
@@ -177,7 +205,7 @@ function studentExamList(me) {
   clearListeners();
   const token = routeToken;
   const box = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
-  const resBox = h('div');
+  const resBox = h('div'), ovBox = h('div');
   // 채점이 끝나 공개된 시험 중 내가 본 시험
   async function paintResults(done, my) {
     const rs = await Promise.all(done.map((e) => Promise.all([val(`results/${e.id}/${me.id}`), val(`reflect/${e.id}/${me.id}`)]).then((v) => v, () => null)));
@@ -194,8 +222,9 @@ function studentExamList(me) {
   show(
     h('div', { class: 'topbar' },
       h('h1', null, me.label), h('span', { class: 'spacer' }),
-      h('button', { class: 'sm', onclick: async () => { if (await confirmBox('다른 학생으로 바꿀까요?', '바꾸기')) { LS.set('studentId', null); route(); } } }, '내가 아니에요')),
-    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, resBox, teacherLink());
+      h('button', { class: 'sm', onclick: async () => { if (await confirmBox('다른 학생으로 바꿀까요?', '바꾸기')) { LS.set('studentId', null); await remove(R(`claims/${user.uid}`)).catch(() => {}); route(); } } }, '내가 아니에요')),
+    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, resBox, ovBox, teacherLink());
+  listen(`overallPub/${me.id}`, (v) => put(ovBox, v && v.text ? h('div', { class: 'card', style: 'margin-top:26px;border-color:var(--ok)' }, h('h2', null, '선생님의 종합 평가'), h('p', { style: 'white-space:pre-wrap' }, v.text)) : null));
   let seq = 0;
   listen('exams', async (obj) => {
     const my = ++seq;
@@ -832,33 +861,71 @@ async function studentsTab(rekey) {
       h('p', { class: 'small', style: 'margin-top:18px' }, h('button', { class: 'link', onclick: async () => { if (await confirmBox('새 열쇠를 만들고 이름을 다시 입력할까요?\n학생 번호와 지난 시험 기록은 그대로 유지됩니다. 전에 쓰던 학생용 주소로는 이름이 보이지 않게 되므로, 새 주소를 다시 나눠 줘야 합니다.', '새로 입력')) studentsTab(true); } }, '학생용 주소를 잃어버렸어요 → 이름 다시 입력하기'))));
     return;
   }
-  const ta = h('textarea', { rows: Math.max(10, students.length + 2), placeholder: '한 줄에 한 명씩 이름을 적으세요.\n예)\n김가은\n박도윤\n이서준', value: students.map((s) => s.name).join('\n') });
+  const pins = (await val('pins')) || {};
+  const rows = students.map((s) => ({ id: s.id, no: String(s.no), name: rekey || !s.named ? '' : s.name, pin: pins[s.id] || '' }));
+  const removed = [];
+  const tbody = h('tbody'), countEl = h('span', { class: 'muted' });
+  let showPins = false;
+  const nextNo = () => rows.reduce((m, r) => Math.max(m, parseInt(r.no, 10) || 0), 0) + 1;
+  const randPin = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 10000).padStart(4, '0');
+  const sortRows = () => rows.sort((x, y) => (parseInt(x.no, 10) || 1e9) - (parseInt(y.no, 10) || 1e9));
+  function paintRows() {
+    tbody.replaceChildren(...rows.map((r) => h('tr', null,
+      h('td', null, h('input', { type: 'number', class: 'w80', min: 1, value: r.no, 'aria-label': '번호', oninput: (e) => { r.no = e.target.value.trim(); } })),
+      h('td', { class: 'l' }, h('input', { type: 'text', class: 'w240', value: r.name, placeholder: rekey && r.id ? `${r.no}번 학생 이름` : '이름', 'aria-label': '이름', oninput: (e) => { r.name = e.target.value; } })),
+      h('td', { class: 'l' }, h('input', { type: showPins ? 'text' : 'password', class: 'w120', value: r.pin, placeholder: '없음', autocomplete: 'off', maxlength: 12, 'aria-label': '비밀번호', oninput: (e) => { r.pin = e.target.value.trim(); } })),
+      h('td', { class: 'noprint' }, h('button', { class: 'sm danger', onclick: () => { if (r.id) removed.push(r.id); rows.splice(rows.indexOf(r), 1); paintRows(); } }, '삭제')))));
+    if (!rows.length) tbody.replaceChildren(h('tr', null, h('td', { colspan: 4, class: 'muted' }, '아직 학생이 없습니다. 아래에서 추가해 주세요.')));
+    countEl.textContent = `${rows.length}명`;
+  }
+  const bulk = h('textarea', { rows: 5, placeholder: '여러 명을 한꺼번에 추가: 한 줄에 한 명씩 이름을 적으세요.\n번호를 직접 정하려면 "24 김가은" 처럼 번호를 앞에 적습니다.\n번호를 안 적으면 마지막 번호 다음부터 차례로 붙습니다.' });
+  const addBulk = () => {
+    const lines = bulk.value.split('\n').map((t) => t.trim()).filter(Boolean);
+    if (!lines.length) { rows.push({ id: null, no: String(nextNo()), name: '', pin: '' }); paintRows(); return; }
+    for (const line of lines) { const m = line.match(/^(\d{1,3})\s*[번.)]?\s+(.+)$/); rows.push({ id: null, no: m ? String(parseInt(m[1], 10)) : String(nextNo()), name: m ? m[2].trim() : line, pin: '' }); }
+    bulk.value = ''; sortRows(); paintRows();
+  };
   const save = async () => {
-    const names = ta.value.split('\n').map((s) => s.trim());
-    while (names.length && !names[names.length - 1]) names.pop();
+    const nos = new Set();
+    for (const r of rows) {
+      const n = parseInt(r.no, 10);
+      if (!(n >= 1) || String(n) !== String(r.no).replace(/^0+(?=\d)/, '')) { alertBox(`번호를 확인해 주세요: "${r.no || '(빈칸)'}" (${r.name || '이름 없음'})`); return; }
+      if (nos.has(n)) { alertBox(`${n}번이 두 명입니다. 번호가 겹치지 않게 고쳐 주세요.`); return; }
+      nos.add(n);
+      if (!r.name.trim()) { alertBox(`${n}번 학생의 이름이 비어 있습니다.`); return; }
+      if (r.pin && r.pin.length < 3) { alertBox(`${n}번 학생의 비밀번호가 너무 짧습니다. (3자 이상)`); return; }
+    }
+    if (removed.length && !(await confirmBox(`${removed.length}명이 명단에서 빠집니다. 계속할까요?\n(빠진 학생의 지난 시험 답안은 결과 표에 더 이상 나타나지 않습니다)`, '저장'))) return;
     const key = rekey ? newClassKey() : classKey() || newClassKey();
     const upd = {};
-    for (let i = 0; i < names.length; i++) {
-      const old = students[i];
-      if (!names[i]) { if (old) upd[`students/${old.id}`] = null; continue; }
-      upd[`students/${old ? old.id : push(R('students')).key}`] = { no: i + 1, enc: await encName(names[i], key) };
+    for (const id of removed) { upd[`students/${id}`] = null; upd[`pins/${id}`] = null; }
+    for (const r of rows) {
+      const id = r.id || push(R('students')).key;
+      upd[`students/${id}`] = { no: parseInt(r.no, 10), enc: await encName(r.name.trim(), key), ...(r.pin ? { p: true } : {}) };
+      upd[`pins/${id}`] = r.pin || null;
     }
-    students.slice(names.length).forEach((s) => { upd[`students/${s.id}`] = null; });
-    const removed = Object.values(upd).filter((v) => v === null).length;
-    if (removed && !(await confirmBox(`${removed}명이 명단에서 빠집니다. 계속할까요?\n(빠진 학생의 지난 시험 답안은 결과 표에 더 이상 나타나지 않습니다)`, '저장'))) return;
     try { if (Object.keys(upd).length) await update(R('/'), upd); setClassKey(key); toast('명단을 저장했습니다'); teacherHome(); } catch (e) { alertBox(errText(e)); }
   };
-  const linkBox = classKey() && students.length && !rekey ? h('div', { class: 'card', style: 'border-color:var(--brand)' },
+  const linkBox = classKey() && students.length && !rekey ? h('div', { class: 'card noprint', style: 'border-color:var(--brand)' },
     h('h2', null, '학생용 주소 (꼭 보관하세요)'),
     h('input', { type: 'text', class: 'wfull', readonly: true, value: studentLink(), onfocus: (e) => e.target.select() }),
     h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: async () => { try { await navigator.clipboard.writeText(studentLink()); toast('주소를 복사했습니다'); } catch (e) { toast('주소 칸을 눌러 직접 복사해 주세요'); } } }, '주소 복사')),
     h('p', { class: 'small' }, '학생 태블릿에는 ', h('b', null, '이 주소'), '로 바로가기를 만들어 주세요. 주소 끝의 #k=… 부분이 이름을 푸는 열쇠입니다.'),
     h('p', { class: 'muted small' }, 'Firebase에는 이름 대신 암호문만 저장되고, 열쇠는 이 주소와 각 기기의 브라우저에만 있습니다. 이 주소를 메모장·수업 자료 등에 따로 적어 두세요. 잃어버리면 이름을 다시 입력해야 합니다(번호와 시험 기록은 유지). 열쇠 없이 들어온 기기에는 "1번, 2번…"처럼 번호만 보입니다.')) : null;
+  const pinType = () => tbody.querySelectorAll('input[aria-label="비밀번호"]').forEach((el) => { el.type = showPins ? 'text' : 'password'; });
   teacherShell(linkBox, h('div', { class: 'card' },
     h('h2', null, rekey ? '학생 명단 — 이름 다시 입력' : '학생 명단'),
-    rekey ? h('p', { style: 'color:var(--warn)' }, '각 줄의 "1번, 2번…"을 그 번호 학생의 이름으로 바꿔 적은 뒤 저장하세요.') : null,
-    h('p', { class: 'muted small' }, '한 줄에 한 명씩, 번호 순서대로 적으면 위에서부터 1번, 2번… 이 됩니다. 엑셀의 이름 열을 복사해 붙여 넣어도 됩니다. 이름을 고칠 때는 그 줄에서 고치세요(줄 순서가 곧 번호입니다). 전출 학생은 줄을 비워 두면 다른 학생 번호가 바뀌지 않습니다. 이름은 암호로 바뀌어 저장됩니다.'),
-    ta, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: save }, '명단 저장'), h('span', { class: 'muted' }, `현재 ${students.length}명`))));
+    rekey ? h('p', { style: 'color:var(--warn)' }, '번호마다 학생 이름을 다시 적은 뒤 저장하세요.') : null,
+    h('p', { class: 'muted small noprint' }, '번호는 자유롭게 정할 수 있습니다(빈 번호가 있어도 됩니다). 번호나 이름을 고쳐도 그 학생의 시험 기록은 그대로 이어집니다. 이름은 암호로 바뀌어 저장됩니다.'),
+    h('div', { class: 'row noprint', style: 'margin-bottom:8px' },
+      h('button', { onclick: () => { let n = 0; rows.forEach((r) => { if (!r.pin) { r.pin = randPin(); n++; } }); showPins = true; paintRows(); toast(n ? `${n}명의 비밀번호를 만들었습니다. [명단 저장]을 눌러야 적용됩니다.` : '비밀번호가 없는 학생이 없습니다'); } }, '비밀번호 자동으로 만들기'),
+      h('button', { onclick: () => { showPins = !showPins; pinType(); } }, '비밀번호 보기/숨기기'),
+      h('button', { onclick: () => { showPins = true; pinType(); window.print(); } }, '비밀번호 표 인쇄'),
+      h('button', { class: 'danger', onclick: async () => { if (await confirmBox('모든 학생의 비밀번호를 없앨까요?\n[명단 저장]을 눌러야 적용됩니다.', '모두 없애기', 'danger')) { rows.forEach((r) => { r.pin = ''; }); paintRows(); } } }, '비밀번호 모두 없애기')),
+    h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), h('th', { class: 'l' }, '비밀번호'), h('th', { class: 'noprint' }, ''))), tbody)),
+    h('p', { class: 'muted small noprint' }, '비밀번호를 넣은 학생은 자기 이름을 누른 뒤 비밀번호가 맞아야 들어갈 수 있습니다. 비워 두면 비밀번호 없이 들어갑니다. 한 번 맞게 입력한 기기에서는 다시 묻지 않으며, 비밀번호를 바꾸면 다시 묻습니다.'),
+    h('div', { class: 'noprint', style: 'margin-top:14px' }, bulk, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { onclick: addBulk }, '+ 학생 추가'), h('span', { class: 'spacer' }), countEl, h('button', { class: 'primary big', onclick: save }, '명단 저장')))));
+  paintRows();
 }
 
 // ── 종합 성적 ──
@@ -901,7 +968,7 @@ async function summaryTab() {
         const chunk = targets.slice(at, at + 5);
         const res = await generateOverall(cfg, chunk.map((s, n) => ({ s: n, ...payload(s) })));
         const upd = {};
-        chunk.forEach((s, n) => { if (res[n]) { overall[s.id] = { text: res[n], by: 'ai', at: Date.now() }; upd[`private/overall/${s.id}`] = overall[s.id]; } });
+        chunk.forEach((s, n) => { if (res[n]) { overall[s.id] = { text: res[n], by: 'ai', at: Date.now(), pub: false }; upd[`private/overall/${s.id}`] = overall[s.id]; upd[`overallPub/${s.id}`] = null; } });
         if (Object.keys(upd).length) await update(R('/'), upd);
         paint();
       }
@@ -910,11 +977,24 @@ async function summaryTab() {
     busy = false; paint();
   }
 
+  // 종합 평가 저장. pub 이 켜진 학생만 학생이 읽을 수 있는 곳(overallPub)에도 올림
+  async function saveOverall(sid, text, by, pub) {
+    const o = text ? { text, by, at: Date.now(), pub: !!pub } : null;
+    await update(R('/'), { [`private/overall/${sid}`]: o, [`overallPub/${sid}`]: o && o.pub ? { text, at: o.at } : null });
+    if (o) overall[sid] = o; else delete overall[sid];
+  }
+  async function setPub(list, pub) {
+    try { for (const s of list) if (overall[s.id]) await saveOverall(s.id, overall[s.id].text, overall[s.id].by || 'teacher', pub); toast(pub ? '학생 화면에 공개했습니다' : '학생 화면에서 숨겼습니다'); }
+    catch (e) { await alertBox(errText(e)); }
+    paint();
+  }
   async function profile(s) {
     if (!took(s.id)) { toast('응시한 시험이 없는 학생입니다'); return; }
     const ta = h('textarea', { rows: 7, value: (overall[s.id] || {}).text || '', placeholder: '이 학생의 종합 평가를 직접 쓰거나, 아래 [AI로 쓰기]를 눌러 초안을 받아 고쳐 쓰세요.' });
+    const pubCb = h('input', { type: 'checkbox', checked: !!(overall[s.id] || {}).pub });
     const act = await dialog(h('div', null, h('h2', null, s.label),
       h('p', null, h('label', null, '종합 평가'), ta),
+      h('p', null, h('label', null, pubCb, ' 이 학생의 화면에 종합 평가 보여 주기')),
       cols.filter((c) => c.by[s.id]).map((c) => { const g = c.by[s.id];
         return h('div', { class: 'qedit' }, h('b', null, c.e.title), h('span', { class: 'muted small' }, `  ${c.e.date || ''} · ${text(g)} / ${c.full}점`),
           g.areas.length ? h('p', { class: 'small' }, g.areas.map((a) => h('span', { class: 'badge ' + (a.pct >= 80 ? 'open' : a.pct >= 60 ? 'warn' : 'bad'), style: 'margin-right:6px' }, `${a.area} ${a.pct}%`))) : null,
@@ -924,7 +1004,7 @@ async function summaryTab() {
       [{ label: '닫기', value: 'close' }, { label: 'AI로 쓰기', value: 'ai' }, { label: '저장', value: 'save', class: 'primary' }]);
     if (act === 'save') {
       const v = ta.value.trim();
-      try { await set(R(`private/overall/${s.id}`), v ? { text: v, by: 'teacher', at: Date.now() } : null); if (v) overall[s.id] = { text: v, by: 'teacher' }; else delete overall[s.id]; toast('저장했습니다'); paint(); }
+      try { await saveOverall(s.id, v, v === (overall[s.id] || {}).text ? (overall[s.id].by || 'teacher') : 'teacher', pubCb.checked); toast('저장했습니다'); paint(); }
       catch (e) { alertBox(errText(e)); }
     } else if (act === 'ai') {
       if (ta.value.trim() && !(await confirmBox('지금 적힌 종합 평가를 AI가 새로 쓴 글로 바꿀까요?', '바꾸기'))) return profile(s);
@@ -962,10 +1042,12 @@ async function summaryTab() {
           h('button', { class: 'primary noprint', disabled: busy || !todo.length, onclick: () => runAI(todo) }, busy ? 'AI가 종합 평가를 쓰는 중…' : `AI 종합 평가 만들기 (${todo.length}명)`),
           active.length > todo.length ? h('button', { class: 'noprint', disabled: busy, onclick: async () => { if (await confirmBox('이미 있는 종합 평가도 모두 새로 쓸까요?\n직접 고친 내용도 새 글로 바뀝니다.', '모두 다시 만들기')) runAI(active); } }, '모두 다시 만들기') : null),
         h('div', { class: 'tablewrap', style: 'margin-top:10px' }, h('table', null,
-          h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), h('th', { class: 'l' }, '종합 평가'))),
+          h('thead', null, h('tr', null, h('th', null, '번호'), h('th', { class: 'l' }, '이름'), h('th', { class: 'l' }, '종합 평가'), h('th', null, '학생에게 공개'))),
           h('tbody', null, active.map((s) => h('tr', { class: 'clickable', onclick: () => profile(s) }, h('td', null, s.no), h('td', { class: 'l' }, s.name),
-            h('td', { class: 'wrap', style: 'max-width:none;white-space:pre-wrap' }, (overall[s.id] || {}).text || h('span', { class: 'muted' }, '아직 없음 — 눌러서 쓰기'))))))),
-        h('p', { class: 'muted small' }, '종합 평가는 마감된 모든 시험의 점수, 영역별 성취, 틀린 문항의 평가 요소, 학생이 되돌아보기에 쓴 틀린 이유를 함께 보고 씁니다. 선생님만 볼 수 있고 학생 화면에는 나타나지 않습니다. AI에는 학생 이름을 보내지 않습니다. AI가 쓴 글은 초안이니 꼭 읽고 고쳐 주세요.')]);
+            h('td', { class: 'wrap', style: 'max-width:none;white-space:pre-wrap' }, (overall[s.id] || {}).text || h('span', { class: 'muted' }, '아직 없음 — 눌러서 쓰기')),
+            h('td', { onclick: (e) => e.stopPropagation() }, overall[s.id] ? h('input', { type: 'checkbox', 'aria-label': s.label + ' 학생에게 공개', style: 'width:22px;height:22px', checked: !!overall[s.id].pub, onchange: (e) => setPub([s], e.target.checked) }) : null)))))),
+        h('div', { class: 'row noprint', style: 'margin-top:8px' }, h('button', { onclick: () => setPub(active, true) }, '모두 공개'), h('button', { onclick: () => setPub(active, false) }, '모두 숨기기')),
+        h('p', { class: 'muted small' }, '종합 평가는 마감된 모든 시험의 점수, 영역별 성취, 틀린 문항의 평가 요소, 학생이 되돌아보기에 쓴 틀린 이유를 함께 보고 씁니다. "학생에게 공개"를 켠 학생에게만 그 학생의 화면에 나타나고, 켜지 않으면 선생님만 봅니다. AI가 새로 쓴 글은 공개가 꺼진 상태로 저장되니 읽어 본 뒤 켜 주세요. AI에는 학생 이름을 보내지 않습니다.')]);
   }
   paint();
 }
