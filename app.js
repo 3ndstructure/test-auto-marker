@@ -236,7 +236,7 @@ function studentExamList(me) {
   listen('exams', async (obj) => {
     const my = ++seq;
     paintResults(sortExams(obj).filter((e) => e.status === 'closed' && e.released), my);
-    const open = sortExams(obj).filter((e) => e.status === 'open');
+    const open = sortExams(obj).filter((e) => e.status === 'open' || (e.status === 'closed' && e.retake && e.retake[me.id]));
     const subs = await Promise.all(open.map((e) => get(R(`subs/${e.id}/${me.id}`)).then((s) => ({ ok: true, v: s.val() }), () => ({ ok: false }))));
     if (my !== seq || token !== routeToken) return;
     if (!open.length) { box.replaceChildren(h('div', { class: 'card center' }, h('p', null, '지금 진행 중인 평가가 없습니다.'), h('p', { class: 'muted small' }, '선생님이 시험을 시작하면 여기에 나타납니다.'))); return; }
@@ -384,7 +384,7 @@ function studentSheet(me, exam, sub) {
 
   render(); setState(sub ? '자동 저장됨' : '');
   listen(`exams/${exam.id}`, (e) => {
-    const nowClosed = !e || e.status !== 'open';
+    const nowClosed = !e || !(e.status === 'open' || (e.status === 'closed' && e.retake && e.retake[me.id]));
     const aw = !!(e && e.allowWithdraw);
     if (nowClosed !== closed || aw !== allowWithdraw) {
       if (nowClosed && !closed) clearTimeout(timer);
@@ -714,25 +714,44 @@ async function monitorView(exam, body) {
     openExam(exam.id, 'result');
   }
   const act = async (fn, okMsg) => { try { await fn(); toast(okMsg); } catch (e) { alertBox(errText(e)); } };
+  // 재시험: 마감된 시험을 결석한 학생에게만 다시 열어 줌
+  let retake = exam.retake || {}, lastSubs = {};
+  const retakeBox = h('div');
+  const allowRetake = (list) => act(() => update(R(`exams/${exam.id}/retake`), Object.fromEntries(list.map((s) => [s.id, true]))), `${list.length}명에게 재시험을 열었습니다. 학생 화면 "오늘의 평가"에 나타납니다.`);
+  const endRetake = (list) => act(async () => { await update(R(`exams/${exam.id}/retake`), Object.fromEntries(list.map((s) => [s.id, null]))); await republish(exam.id); }, `${list.length}명의 재시험을 마감하고 채점했습니다`);
   put(body, 
     exam.status === 'draft' ? h('div', { class: 'card row' }, h('span', null, '아직 시작하지 않은 시험입니다.'), h('button', { class: 'primary', onclick: () => startExam(exam) }, '시험 시작')) : null,
     exam.status === 'closed' ? h('div', { class: 'card row' }, h('span', null, '마감된 시험입니다.'), h('button', { onclick: async () => { if (await confirmBox('시험을 다시 열까요? 학생들이 다시 답을 쓰고 제출할 수 있게 됩니다.', '다시 열기')) { await update(R(`exams/${exam.id}`), { status: 'open' }); teacherHome(); } } }, '시험 다시 열기')) : null,
+    retakeBox,
     h('div', { class: 'card row' }, stats, h('span', { class: 'spacer' }), exam.status === 'open' ? closeBtn : null),
     table,
     h('p', { class: 'muted small' }, '기기 변경: 학생이 다른 태블릿으로 바꿔야 할 때 누르면, 쓰던 답을 그대로 새 기기에서 이어 씁니다. · 초기화: 그 학생의 답안을 완전히 지웁니다(이름을 잘못 고른 경우).'));
-  listen(`subs/${exam.id}`, (obj) => {
-    const subs = obj || {};
+  listen(`subs/${exam.id}`, (obj) => { lastSubs = obj || {}; paintMon(); });
+  if (exam.status === 'closed') listen(`exams/${exam.id}/retake`, (v) => { retake = v || {}; paintMon(); });
+  function paintMon() {
+    const subs = lastSubs;
     let nSub = 0, nDraft = 0;
+    if (exam.status === 'closed') {
+      const absent = students.filter((s) => !subs[s.id] && !retake[s.id]), going = students.filter((s) => retake[s.id]);
+      put(retakeBox, h('div', { class: 'card', style: 'border-color:var(--brand)' }, h('h3', null, '결석한 학생 재시험'),
+        h('p', { class: 'muted small' }, '재시험을 열어 준 학생에게만 이 시험이 다시 나타납니다. 다른 학생의 결과는 그대로입니다. 학생이 제출하면 [재시험 마감]을 눌러 주세요. 그때 채점되어 결과에 들어갑니다.'),
+        h('div', { class: 'row' },
+          h('button', { class: 'primary', disabled: !absent.length, onclick: async () => { if (await confirmBox(`응시하지 않은 ${absent.length}명에게 재시험을 열까요?\n${absent.map((s) => s.name).join(', ')}`, '재시험 열기')) allowRetake(absent); } }, `미응시 학생 모두 재시험 열기 (${absent.length}명)`),
+          going.length ? h('button', { class: 'ok', onclick: async () => { const not = going.filter((s) => !(subs[s.id] && subs[s.id].submitted)); if (await confirmBox(`재시험 중인 ${going.length}명을 모두 마감하고 채점할까요?` + (not.length ? `\n아직 제출하지 않은 학생: ${not.map((s) => s.name).join(', ')}` : ''), '마감하고 채점', 'ok')) endRetake(going); } }, `재시험 모두 마감 (${going.length}명)`) : null)));
+    }
     const rows = students.map((s) => {
       const v = subs[s.id];
       const answered = v ? exam.questions.filter((q, i) => !isEmpty(q, (v.answers || {})['q' + i])).length : 0;
       if (v && v.submitted) nSub++; else if (v) nDraft++;
       const p = `subs/${exam.id}/${s.id}`;
       return h('tr', null, h('td', null, s.no), h('td', { class: 'l' }, s.name),
-        h('td', null, v ? (v.submitted ? h('span', { class: 'badge open' }, '제출 완료') : h('span', { class: 'badge warn' }, '작성 중')) : h('span', { class: 'badge' }, '시작 전')),
+        h('td', null, v ? (v.submitted ? h('span', { class: 'badge open' }, '제출 완료') : h('span', { class: 'badge warn' }, '작성 중')) : h('span', { class: 'badge' }, '시작 전'), retake[s.id] ? h('span', { class: 'badge warn', style: 'margin-left:6px' }, '재시험 중') : null),
         h('td', null, v ? `${answered} / ${exam.questions.length}` : '-'),
         h('td', null, v && v.updatedAt ? new Date(v.updatedAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }) : '-'),
-        h('td', { class: 'l noprint' }, v ? [
+        h('td', { class: 'l noprint' },
+          exam.status === 'closed' && retake[s.id] ? [h('button', { class: 'sm ok', onclick: () => endRetake([s]) }, '재시험 마감'), ' '] : null,
+          exam.status === 'closed' && !retake[s.id] && !(v && v.submitted) ? [h('button', { class: 'sm primary', onclick: () => allowRetake([s]) }, '재시험 열기'), ' '] : null,
+          v ? [
           v.submitted ? h('button', { class: 'sm', onclick: () => act(() => update(R(p), { submitted: false }), '제출을 취소시켰습니다') }, '제출 취소시키기') : null, ' ',
           h('button', { class: 'sm', onclick: () => act(() => update(R(p), { owner: '' }), '이제 다른 기기에서 이어 쓸 수 있습니다') }, '기기 변경'), ' ',
           h('button', { class: 'sm danger', onclick: async () => { if (await confirmBox(`${s.name} 학생의 답안을 모두 지울까요?`, '초기화', 'danger')) act(() => remove(R(p)), '초기화했습니다'); } }, '초기화')] : null));
@@ -744,7 +763,7 @@ async function monitorView(exam, body) {
     table.replaceChildren(h('div', { class: 'tablewrap' }, h('table', null,
       h('thead', null, h('tr', null, ['번호', '이름', '상태', '답한 문항', '마지막 저장', ''].map((t, i) => h('th', { class: i === 1 || i === 5 ? 'l' : '' }, t)))),
       h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colspan: 6, class: 'muted' }, '학생 명단이 없습니다. [학생 명단] 탭에서 먼저 등록해 주세요.'))))));
-  });
+  }
 }
 
 // ── 채점 결과 ──
@@ -1133,6 +1152,7 @@ async function republish(examId) {
   const [subsObj, keyRaw, manObj] = await Promise.all([val(`subs/${examId}`), val(`keys/${examId}`), val(`manual/${examId}`)]);
   const keys = toList(keyRaw, qs.length), full = totalPoints(qs), results = {}, explain = {};
   for (const [sid, sub] of Object.entries(subsObj || {})) {
+    if (raw.retake && raw.retake[sid]) continue; // 재시험 중인 학생은 마감할 때까지 결과를 내보내지 않음
     const g = gradeStudent(qs, keys, sub.answers, (manObj || {})[sid]);
     results[sid] = { total: g.total, full, pending: g.pending, items: g.items.map((it) => ({ p: it.pts, s: it.score == null ? -1 : it.score, w: isWrong(it) ? 1 : 0 })) };
   }
