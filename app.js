@@ -1340,8 +1340,8 @@ async function paintWriting(box, me, obj) {
   const mine = await Promise.all(tasks.map((t) => val(`writing/${t.id}/${me.id}`).catch(() => null)));
   const list = tasks.map((t, i) => ({ t, w: mine[i] })).filter((x) => x.t.status === 'open' || x.w).slice(0, 12);
   put(box, list.length ? h('h2', { style: 'margin-top:26px' }, '글쓰기') : null, list.map(({ t, w }) => h('div', { class: 'card exam-item' },
-    h('div', null, h('div', { class: 'title' }, t.title), w && w.text ? h('span', { class: 'badge warn' }, `${w.text.length}자 썼어요`) : h('span', { class: 'badge' }, '아직 안 썼어요'), t.status === 'closed' ? h('span', { class: 'badge closed', style: 'margin-left:6px' }, '마감') : null),
-    h('span', { class: 'spacer' }), h('button', { class: t.status === 'open' ? 'primary' : '', onclick: () => studentWriting(me, t) }, t.status === 'open' ? (w && w.text ? '이어서 쓰기' : '글 쓰러 가기') : '내 글 보기'))));
+    h('div', null, h('div', { class: 'title' }, t.title), w && w.text ? h('span', { class: 'badge warn' }, w.by === 'teacher' ? '종이에 쓴 글이 올라왔어요 · 확인해 보세요' : `${w.text.length}자 썼어요`) : h('span', { class: 'badge' }, '아직 안 썼어요'), t.status === 'closed' ? h('span', { class: 'badge closed', style: 'margin-left:6px' }, '마감') : null),
+    h('span', { class: 'spacer' }), h('button', { class: t.status === 'open' ? 'primary' : '', onclick: () => studentWriting(me, t) }, t.status === 'open' ? (w && w.text ? (w.by === 'teacher' ? '내 글 확인하고 고치기' : '이어서 쓰기') : '글 쓰러 가기') : '내 글 보기'))));
 }
 
 // ── 학생: 글 쓰기 + 첨삭 받기 + AI와 이야기하기 ──
@@ -1359,8 +1359,20 @@ async function studentWriting(me, task) {
   const sendBtn = h('button', { class: 'primary', onclick: sendChat }, '보내기');
   const save = async () => { clearTimeout(timer); if (!open) return false; dirty = false; state.textContent = '저장 중…'; try { await set(R('writing/' + base), { text, updatedAt: serverTimestamp() }); state.textContent = dirty ? '저장 중…' : '자동 저장됨'; return true; } catch (e) { dirty = true; state.textContent = '⚠ 저장 실패 — 인터넷을 확인하세요'; return false; } };
   const ta = h('textarea', { rows: 14, value: text, maxlength: 20000, placeholder: '여기에 글을 쓰세요. 쓰는 동안 자동으로 저장됩니다.', 'aria-label': '내 글', readonly: !open,
-    oninput: (e) => { text = e.target.value; count.textContent = text.length + '자'; dirty = true; state.textContent = '저장 중…'; clearTimeout(timer); timer = setTimeout(save, 1000); } });
+    oninput: (e) => { text = e.target.value; count.textContent = text.length + '자'; dirty = true; if (ocrOn) paintOcr(true); state.textContent = '저장 중…'; clearTimeout(timer); timer = setTimeout(save, 1000); } });
   count.textContent = text.length + '자';
+  // 선생님이 올린 손글씨를 AI가 읽어 넣어 준 글이면 알려 주고, 학생이 직접 확인·수정하게 함
+  const ocrBox = h('div');
+  let seenAt = (w && w.updatedAt) || 0, ocrOn = false;
+  function paintOcr(on) {
+    ocrOn = on;
+    const holes = (text.match(/□/g) || []).length;
+    put(ocrBox, on ? h('div', { class: 'card', style: 'border-color:var(--warn);background:#fffaf0' },
+      h('b', null, '📄 종이에 쓴 내 글을 AI가 읽어서 옮겨 놓았어요.'),
+      h('p', null, '종이와 견주어 보고, 잘못 옮겨진 글자가 있으면 아래에서 직접 고쳐 주세요.' + (holes ? ` 읽지 못한 글자는 □ 로 표시했어요(${holes}개).` : '')),
+      open ? h('p', { class: 'muted small' }, '고친 뒤에는 글을 더 다듬거나 AI에게 첨삭을 받을 수 있어요.') : null) : null);
+  }
+  paintOcr(!!(w && w.by === 'teacher'));
   function paintHelper() {
     helperOn = srvNow() - statusAt < 70000;
     helper.className = 'badge ' + (helperOn ? 'open' : 'bad');
@@ -1392,6 +1404,7 @@ async function studentWriting(me, task) {
     h('div', { class: 'topbar' }, h('h1', null, task.title), h('span', { class: 'spacer' }), h('span', { class: 'badge' }, me.label), h('button', { class: 'sm', onclick: async () => { if (dirty) await save(); studentExamList(me); } }, '← 목록')),
     task.prompt ? h('div', { class: 'card' }, h('h3', null, '쓸 내용'), h('p', { style: 'white-space:pre-wrap' }, task.prompt), task.rubric ? [h('h3', { style: 'margin-top:10px' }, '이런 점을 봐요'), h('p', { style: 'white-space:pre-wrap' }, task.rubric)] : null) : null,
     !open ? h('div', { class: 'card', style: 'border-color:var(--warn)' }, '마감된 글쓰기입니다. 글과 첨삭을 볼 수만 있어요.') : null,
+    ocrBox,
     h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, '내 글'), h('span', { class: 'spacer' }), count, state), ta,
       task.selfReview ? h('div', { class: 'row', style: 'margin-top:10px' }, revBtn, helper) : null),
     fbBox,
@@ -1402,6 +1415,16 @@ async function studentWriting(me, task) {
   const tick = setInterval(paintHelper, 5000); unsubs.push(() => clearInterval(tick));
   listen('wstatus', (v) => { statusAt = (v && v.at) || 0; paintHelper(); });
   listen(`wtasks/${task.id}/status`, (st) => { const o = st === 'open'; if (o !== open) { open = o; ta.readOnly = !open; paintHelper(); if (!open) alertBox('선생님이 글쓰기를 마감했습니다. 지금까지 쓴 글은 저장되어 있습니다.'); } });
+  // 내가 이 화면을 열어 둔 동안 선생님이 손글씨 글을 올리면 바로 불러옴
+  listen('writing/' + base, async (v) => {
+    if (!v || v.by !== 'teacher' || !v.updatedAt || v.updatedAt === seenAt) return;
+    seenAt = v.updatedAt;
+    if (v.text === text) { paintOcr(true); return; }
+    if (text.trim() && !(await confirmBox('선생님이 종이에 쓴 내 글을 올려 주셨어요.\n지금 화면에 있는 글 대신 그 글을 불러올까요?', '불러오기'))) return;
+    clearTimeout(timer); dirty = false;
+    text = v.text || ''; ta.value = text; count.textContent = text.length + '자'; state.textContent = '';
+    paintOcr(true); toast('종이에 쓴 글을 불러왔어요');
+  });
   listen('wfb/' + base, (obj) => {
     const list = byKey(obj).reverse();
     nSelf = list.filter((f) => f.by === 'self').length;
@@ -1526,7 +1549,7 @@ async function wtaskPage() {
     if (!parts && text.length < 30) throw new Error(`${s.label}: 글이 너무 짧아 첨삭할 수 없습니다.`);
     const fb = await reviewWriting(cfg, { task: { ...task, ...f }, text: parts ? '' : text }, parts);
     const upd = {};
-    if (parts && fb.transcript) upd[`writing/${id}/${s.id}`] = { text: fb.transcript, updatedAt: Date.now(), by: 'teacher' };
+    if (parts && fb.transcript) { upd[`writing/${id}/${s.id}`] = { text: fb.transcript, updatedAt: Date.now(), by: 'teacher' }; upd[`wtasks/${id}/touchedAt`] = Date.now(); }
     delete fb.transcript;
     upd[`wfb/${id}/${s.id}/${push(R('wfb')).key}`] = { ...fb, by: 'teacher', at: Date.now() };
     await update(R('/'), upd);
@@ -1567,8 +1590,9 @@ async function wtaskPage() {
     pieces.forEach((pc, i) => { if (chosen[i]) upd[`writing/${id}/${chosen[i]}`] = { text: pc.text.slice(0, 20000), updatedAt: Date.now(), by: 'teacher' }; });
     const n = Object.keys(upd).length;
     if (!n) return;
+    upd[`wtasks/${id}/touchedAt`] = Date.now(); // 학생 목록 화면이 바로 새로 고쳐지도록
     try { await update(R('/'), upd); } catch (e) { await alertBox(errText(e)); return; }
-    Object.entries(upd).forEach(([k, v]) => { W[k.split('/')[2]] = v; });
+    Object.entries(upd).forEach(([k, v]) => { if (k.startsWith('writing/')) W[k.split('/')[2]] = v; });
     paint();
     if (await confirmBox(`${n}명의 글을 저장했습니다.\n이어서 아직 첨삭을 받지 않은 학생의 글을 모두 AI로 첨삭할까요?`, '모두 AI 첨삭')) reviewAll();
   });
@@ -1595,14 +1619,14 @@ async function wtaskPage() {
     } catch (e) { await alertBox(e.message || String(e)); }
   }
   function paint() {
-    const rows = students.map((s) => { const w = W[s.id] || {}; return { s, len: (w.text || '').length, at: w.updatedAt, nfb: Object.keys(FB[s.id] || {}).length, nch: Object.values(CH[s.id] || {}).filter((m) => m.role === 'user').length }; });
+    const rows = students.map((s) => { const w = W[s.id] || {}; return { s, len: (w.text || '').length, hand: w.by === 'teacher', at: w.updatedAt, nfb: Object.keys(FB[s.id] || {}).length, nch: Object.values(CH[s.id] || {}).filter((m) => m.role === 'user').length }; });
     const todo = rows.filter((r) => r.len >= 30 && !r.nfb).length;
     put(table, h('div', { class: 'card row' },
       h('span', { class: 'stat' }, h('b', null, rows.filter((r) => r.len).length), ` / ${students.length}명 글 씀`), h('span', { class: 'stat' }, h('b', null, rows.filter((r) => r.nfb).length), '명 첨삭 받음'), h('span', { class: 'spacer' }),
       h('button', { disabled: busy, onclick: () => bulkIn.click() }, '📄 손글씨 PDF 한꺼번에 올리기'), bulkIn,
       h('button', { class: 'primary', disabled: busy || !todo, onclick: reviewAll }, busy ? 'AI가 첨삭하는 중…' : `아직 첨삭 안 받은 학생 모두 AI 첨삭 (${todo}명)`)),
       h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['번호', '이름', '글자 수', '마지막 저장', 'AI와 대화', '첨삭'].map((t, i) => h('th', { class: i === 1 ? 'l' : '' }, t)))),
-        h('tbody', null, rows.map((r) => h('tr', { class: 'clickable', onclick: () => detail(r.s) }, h('td', null, r.s.no), h('td', { class: 'l' }, r.s.name), h('td', null, r.len || '-'), h('td', null, fmtTime(r.at) || '-'), h('td', null, r.nch ? r.nch + '번' : '-'), h('td', null, r.nfb ? h('span', { class: 'badge open' }, r.nfb + '번') : '-')))))),
+        h('tbody', null, rows.map((r) => h('tr', { class: 'clickable', onclick: () => detail(r.s) }, h('td', null, r.s.no), h('td', { class: 'l' }, r.s.name), h('td', null, r.len || '-', r.len ? h('span', { class: 'muted small' }, r.hand ? ' · 손글씨(학생 확인 전)' : '') : null), h('td', null, fmtTime(r.at) || '-'), h('td', null, r.nch ? r.nch + '번' : '-'), h('td', null, r.nfb ? h('span', { class: 'badge open' }, r.nfb + '번') : '-')))))),
       h('p', { class: 'muted small' }, '"손글씨 PDF 한꺼번에 올리기"는 여러 학생의 글이 담긴 스캔 파일을 AI가 읽어 학생별로 나눠 담습니다(합계 14MB 이하, 쪽수가 많으면 나눠 올리세요). 학생 줄을 누르면 글, 받은 첨삭, AI와 나눈 이야기를 모두 볼 수 있고, 글을 대신 올리거나(붙여 넣기·사진·PDF) AI 첨삭을 받아 줄 수 있습니다. AI에는 학생 이름을 보내지 않습니다.'));
   }
   teacherShell(
