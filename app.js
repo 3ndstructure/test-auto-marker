@@ -4,7 +4,7 @@ import {
   createUserWithEmailAndPassword, signOut, connectAuthEmulator
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
 import {
-  getDatabase, ref, get, set, update, remove, push, onValue, serverTimestamp, connectDatabaseEmulator
+  getDatabase, ref, get, set, update, remove, push, onValue, serverTimestamp, connectDatabaseEmulator, runTransaction
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js';
 import { firebaseConfig } from './firebase-config.js';
 import {
@@ -12,6 +12,7 @@ import {
   fmtAnswer, fmtKey, totalPoints
 } from './grading.js';
 import { qrcode } from './vendor/qrcode.mjs';
+import { chatReply, reviewWriting, filesToParts, splitHandwriting } from './ai.js';
 import { analyzeExam, analyzeAnswerKey, generateFeedback, generateOverall } from './ai.js';
 
 // ───────────────────────── 공통 도구 ─────────────────────────
@@ -84,6 +85,9 @@ if (firebaseConfig.__emulator) { // 개발·시험용
   connectDatabaseEmulator(db, firebaseConfig.__emulator.dbHost, firebaseConfig.__emulator.dbPort);
 }
 const R = (p) => ref(db, p);
+let srvOffset = 0;
+onValue(ref(db, '.info/serverTimeOffset'), (snap) => { srvOffset = snap.val() || 0; });
+const srvNow = () => Date.now() + srvOffset;
 const val = async (p) => (await get(R(p))).val();
 
 let unsubs = [];
@@ -95,6 +99,7 @@ let user = null;
 let routeToken = 0;
 function route() {
   captureKey(); clearListeners(); $modal.replaceChildren(); routeToken++;
+  if (!isTeacherRoute()) stopRelay();
   if (isTeacherRoute()) teacherStart(); else studentStart();
 }
 window.addEventListener('hashchange', route);
@@ -206,7 +211,7 @@ function studentExamList(me) {
   clearListeners();
   const token = routeToken;
   const box = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
-  const resBox = h('div'), ovBox = h('div');
+  const resBox = h('div'), ovBox = h('div'), wBox = h('div');
   // 채점이 끝나 공개된 시험 중 내가 본 시험
   async function paintResults(done, my) {
     const rs = await Promise.all(done.map((e) => Promise.all([val(`results/${e.id}/${me.id}`), val(`reflect/${e.id}/${me.id}`)]).then((v) => v, () => null)));
@@ -224,7 +229,8 @@ function studentExamList(me) {
     h('div', { class: 'topbar' },
       h('h1', null, me.label), h('span', { class: 'spacer' }),
       h('button', { class: 'sm', onclick: async () => { if (await confirmBox('다른 학생으로 바꿀까요?', '바꾸기')) { LS.set('studentId', null); await remove(R(`claims/${user.uid}`)).catch(() => {}); route(); } } }, '내가 아니에요')),
-    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, resBox, ovBox, teacherLink());
+    h('h2', { style: 'margin-top:14px' }, '오늘의 평가'), box, wBox, resBox, ovBox, teacherLink());
+  listen('wtasks', (obj) => paintWriting(wBox, me, obj));
   listen(`overallPub/${me.id}`, (v) => put(ovBox, v && v.text ? h('div', { class: 'card', style: 'margin-top:26px;border-color:var(--ok)' }, h('h2', null, '선생님의 종합 평가'), h('p', { style: 'white-space:pre-wrap' }, v.text)) : null));
   let seq = 0;
   listen('exams', async (obj) => {
@@ -397,7 +403,7 @@ function studentSheet(me, exam, sub) {
 }
 
 // ═════════════════════════ 교사 화면 ═════════════════════════
-const T = { tab: 'exams', examId: null, sub: 'edit' };
+const T = { tab: 'exams', examId: null, sub: 'edit', wtask: null };
 
 async function teacherStart() {
   const token = routeToken;
@@ -437,18 +443,20 @@ async function teacherStart() {
 }
 
 function teacherShell(...content) {
-  const tabs = [['exams', '시험 관리'], ['students', '학생 명단'], ['summary', '종합 성적'], ['settings', '설정']];
+  const tabs = [['exams', '시험 관리'], ['writing', '글쓰기'], ['students', '학생 명단'], ['summary', '종합 성적'], ['settings', '설정']];
   show(
     h('div', { class: 'topbar' }, h('h1', null, '선생님 화면'), h('span', { class: 'spacer' }),
       h('a', { href: '#', class: 'small noprint' }, '학생 화면 보기'),
-      h('button', { class: 'sm', onclick: async () => { await signOut(auth); } }, '로그아웃')),
-    h('div', { class: 'tabs' }, tabs.map(([k, label]) => h('button', { class: T.tab === k && !T.examId ? 'on' : '', onclick: () => { T.tab = k; T.examId = null; teacherHome(); } }, label))),
+      h('button', { class: 'sm', onclick: async () => { stopRelay(); await signOut(auth); } }, '로그아웃')),
+    h('div', { class: 'tabs' }, tabs.map(([k, label]) => h('button', { class: T.tab === k && !T.examId ? 'on' : '', onclick: () => { T.tab = k; T.examId = null; T.wtask = null; teacherHome(); } }, label))),
     ...content);
 }
 
 function teacherHome() {
   clearListeners();
   if (T.examId) return examPage();
+  if (LS.get('relayOff') !== '1') startRelay();
+  if (T.tab === 'writing') return T.wtask ? wtaskPage() : writingTab();
   if (T.tab === 'students') return studentsTab();
   if (T.tab === 'summary') return summaryTab();
   if (T.tab === 'settings') return settingsTab();
@@ -1302,4 +1310,317 @@ async function reflectView(exam, body) {
   republish(exam.id).catch(() => {});
   listen(`reflect/${exam.id}`, (v) => { refl = v || {}; paint(); });
   listen(`fb/${exam.id}`, (v) => { fbAll = v || {}; paint(); });
+}
+
+// ═════════════════════════ 글쓰기: 첨삭 + AI 대화 ═════════════════════════
+// 학생 기기에는 AI 키가 없습니다. 학생이 보낸 요청(wq)을 선생님 브라우저가 받아
+// 선생님의 AI 키로 대신 물어보고, 답을 Firebase에 적어 줍니다("AI 도우미").
+const WLIMIT = { chat: 40, review: 5 };
+const fmtTime = (t) => (t ? new Date(t).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
+const byKey = (obj) => Object.entries(obj || {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, v]) => ({ id, ...v }));
+
+function fbCard(fb) {
+  const good = toList(fb.good).filter(Boolean), improve = toList(fb.improve).filter(Boolean), fixes = toList(fb.fixes).filter(Boolean);
+  return h('div', { class: 'card', style: 'border-color:var(--ok)' },
+    h('div', { class: 'muted small' }, `${fmtTime(fb.at)} · ${fb.by === 'teacher' ? '선생님이 받아 준 AI 첨삭' : 'AI 첨삭'}`),
+    fb.note ? h('p', null, fb.note) : null,
+    good.length ? [h('h3', { style: 'margin-top:10px' }, '👍 잘한 점'), h('ul', { style: 'margin:4px 0;padding-left:22px' }, good.map((g) => h('li', null, g)))] : null,
+    improve.length ? [h('h3', { style: 'margin-top:12px' }, '✏️ 더 좋은 글로 만들려면'), improve.map((x) => h('div', { style: 'margin:8px 0;padding:8px 12px;background:var(--soft);border-radius:10px' },
+      x.quote ? h('div', { class: 'small', style: 'border-left:3px solid var(--brand);padding-left:8px;color:var(--muted);white-space:pre-wrap' }, '"' + x.quote + '"') : null,
+      h('div', null, x.why || ''), x.hint ? h('div', { style: 'color:var(--brand)' }, '→ ' + x.hint) : null))] : null,
+    fixes.length ? [h('h3', { style: 'margin-top:12px' }, '🔤 표현·맞춤법'), h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['내가 쓴 표현', '고친 표현', '이유'].map((t) => h('th', { class: 'l' }, t)))),
+      h('tbody', null, fixes.map((x) => h('tr', null, h('td', { class: 'wrap x', style: 'font-weight:400' }, x.before || ''), h('td', { class: 'wrap o', style: 'font-weight:400' }, x.after || ''), h('td', { class: 'wrap' }, x.why || ''))))))] : null,
+    fb.overall ? [h('h3', { style: 'margin-top:12px' }, '종합 의견'), h('p', { style: 'white-space:pre-wrap' }, fb.overall)] : null,
+    fb.comment ? h('p', { style: 'white-space:pre-wrap;background:#e9f7ef;padding:10px 12px;border-radius:10px' }, h('b', null, '선생님 한마디  '), fb.comment) : null);
+}
+
+// ── 학생: 글쓰기 과제 목록 ──
+async function paintWriting(box, me, obj) {
+  const tasks = byKey(obj).reverse().filter((t) => t.status === 'open' || t.status === 'closed');
+  const mine = await Promise.all(tasks.map((t) => val(`writing/${t.id}/${me.id}`).catch(() => null)));
+  const list = tasks.map((t, i) => ({ t, w: mine[i] })).filter((x) => x.t.status === 'open' || x.w).slice(0, 12);
+  put(box, list.length ? h('h2', { style: 'margin-top:26px' }, '글쓰기') : null, list.map(({ t, w }) => h('div', { class: 'card exam-item' },
+    h('div', null, h('div', { class: 'title' }, t.title), w && w.text ? h('span', { class: 'badge warn' }, `${w.text.length}자 썼어요`) : h('span', { class: 'badge' }, '아직 안 썼어요'), t.status === 'closed' ? h('span', { class: 'badge closed', style: 'margin-left:6px' }, '마감') : null),
+    h('span', { class: 'spacer' }), h('button', { class: t.status === 'open' ? 'primary' : '', onclick: () => studentWriting(me, t) }, t.status === 'open' ? (w && w.text ? '이어서 쓰기' : '글 쓰러 가기') : '내 글 보기'))));
+}
+
+// ── 학생: 글 쓰기 + 첨삭 받기 + AI와 이야기하기 ──
+async function studentWriting(me, task) {
+  clearListeners();
+  const base = `${task.id}/${me.id}`;
+  let w = null;
+  try { w = await val('writing/' + base); } catch (e) { await alertBox('글을 불러오지 못했습니다.'); return studentExamList(me); }
+  let text = (w && w.text) || '', open = task.status === 'open', timer = null, dirty = false;
+  let helperOn = false, statusAt = 0, waitChat = 0, waitRev = 0, nUser = 0, nSelf = 0, lastAi = 0, lastFb = 0;
+  const state = h('span', { class: 'savestate' }), count = h('span', { class: 'muted small' });
+  const fbBox = h('div'), chatBox = h('div', { style: 'max-height:420px;overflow:auto;display:flex;flex-direction:column;gap:8px;padding:4px 0' });
+  const helper = h('span', { class: 'badge' }), revBtn = h('button', { class: 'ok', onclick: askReview }, 'AI에게 첨삭 받기');
+  const chatIn = h('textarea', { rows: 2, maxlength: 1000, placeholder: '예) 무엇을 쓸지 잘 모르겠어요 / 이 문장이 어색한 것 같아요', 'aria-label': 'AI에게 보낼 말' });
+  const sendBtn = h('button', { class: 'primary', onclick: sendChat }, '보내기');
+  const save = async () => { clearTimeout(timer); if (!open) return false; dirty = false; state.textContent = '저장 중…'; try { await set(R('writing/' + base), { text, updatedAt: serverTimestamp() }); state.textContent = dirty ? '저장 중…' : '자동 저장됨'; return true; } catch (e) { dirty = true; state.textContent = '⚠ 저장 실패 — 인터넷을 확인하세요'; return false; } };
+  const ta = h('textarea', { rows: 14, value: text, maxlength: 20000, placeholder: '여기에 글을 쓰세요. 쓰는 동안 자동으로 저장됩니다.', 'aria-label': '내 글', readonly: !open,
+    oninput: (e) => { text = e.target.value; count.textContent = text.length + '자'; dirty = true; state.textContent = '저장 중…'; clearTimeout(timer); timer = setTimeout(save, 1000); } });
+  count.textContent = text.length + '자';
+  function paintHelper() {
+    helperOn = srvNow() - statusAt < 70000;
+    helper.className = 'badge ' + (helperOn ? 'open' : 'bad');
+    helper.textContent = helperOn ? 'AI 도우미 사용 가능' : 'AI 도우미가 꺼져 있어요 (선생님 컴퓨터가 켜져 있어야 해요)';
+    const busyC = waitChat && Date.now() - waitChat < 90000, busyR = waitRev && Date.now() - waitRev < 120000;
+    sendBtn.disabled = !open || !helperOn || busyC || nUser >= WLIMIT.chat; sendBtn.textContent = busyC ? '생각하는 중…' : '보내기';
+    revBtn.disabled = !open || !helperOn || busyR || nSelf >= WLIMIT.review; revBtn.textContent = busyR ? '첨삭하는 중… (1~2분)' : `AI에게 첨삭 받기 (${Math.max(0, WLIMIT.review - nSelf)}번 남음)`;
+  }
+  async function request(type) { await set(push(R('wq')), { type, task: task.id, sid: me.id, uid: user.uid, at: serverTimestamp() }); }
+  async function sendChat() {
+    const msg = chatIn.value.trim();
+    if (!msg) return;
+    if (dirty) await save();
+    waitChat = Date.now(); paintHelper();
+    try { await set(push(R('wchat/' + base)), { role: 'user', text: msg, at: serverTimestamp() }); await request('chat'); chatIn.value = ''; }
+    catch (e) { waitChat = 0; alertBox('보내지 못했습니다. 인터넷 연결을 확인해 주세요.'); }
+    paintHelper();
+  }
+  async function askReview() {
+    if (text.trim().length < 30) { alertBox('글을 조금 더 쓴 뒤에 첨삭을 받아 보세요. (30자 이상)'); return; }
+    if (!(await confirmBox(`지금까지 쓴 글을 AI에게 보여 주고 첨삭을 받을까요?\n(이 과제에서 ${WLIMIT.review - nSelf}번 더 받을 수 있어요)`, '첨삭 받기', 'ok'))) return;
+    if (!(await save())) return;
+    waitRev = Date.now(); paintHelper();
+    try { await request('review'); toast('첨삭을 요청했어요. 잠시 기다려 주세요.'); } catch (e) { waitRev = 0; alertBox('요청하지 못했습니다. 인터넷 연결을 확인해 주세요.'); }
+    paintHelper();
+  }
+  chatIn.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!sendBtn.disabled) sendChat(); } });
+  show(
+    h('div', { class: 'topbar' }, h('h1', null, task.title), h('span', { class: 'spacer' }), h('span', { class: 'badge' }, me.label), h('button', { class: 'sm', onclick: async () => { if (dirty) await save(); studentExamList(me); } }, '← 목록')),
+    task.prompt ? h('div', { class: 'card' }, h('h3', null, '쓸 내용'), h('p', { style: 'white-space:pre-wrap' }, task.prompt), task.rubric ? [h('h3', { style: 'margin-top:10px' }, '이런 점을 봐요'), h('p', { style: 'white-space:pre-wrap' }, task.rubric)] : null) : null,
+    !open ? h('div', { class: 'card', style: 'border-color:var(--warn)' }, '마감된 글쓰기입니다. 글과 첨삭을 볼 수만 있어요.') : null,
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, '내 글'), h('span', { class: 'spacer' }), count, state), ta,
+      task.selfReview ? h('div', { class: 'row', style: 'margin-top:10px' }, revBtn, helper) : null),
+    fbBox,
+    task.chat ? h('div', { class: 'card', style: 'border-color:var(--brand)' }, h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, '💬 AI와 이야기하며 글 다듬기'), h('span', { class: 'spacer' }), task.selfReview ? null : helper),
+      h('p', { class: 'muted small' }, '무엇을 쓰고 싶은지, 왜 그렇게 생각했는지 AI가 물어봐 줘요. 글을 대신 써 주지는 않아요. 나눈 이야기는 선생님도 볼 수 있어요.'),
+      chatBox, h('div', { class: 'row', style: 'margin-top:8px;align-items:flex-end' }, h('div', { style: 'flex:1' }, chatIn), sendBtn)) : null);
+  paintHelper();
+  const tick = setInterval(paintHelper, 5000); unsubs.push(() => clearInterval(tick));
+  listen('wstatus', (v) => { statusAt = (v && v.at) || 0; paintHelper(); });
+  listen(`wtasks/${task.id}/status`, (st) => { const o = st === 'open'; if (o !== open) { open = o; ta.readOnly = !open; paintHelper(); if (!open) alertBox('선생님이 글쓰기를 마감했습니다. 지금까지 쓴 글은 저장되어 있습니다.'); } });
+  listen('wfb/' + base, (obj) => {
+    const list = byKey(obj).reverse();
+    nSelf = list.filter((f) => f.by === 'self').length;
+    if (list.length && list[0].id !== lastFb) { if (waitRev) toast('첨삭이 도착했어요!'); lastFb = list[0].id; waitRev = 0; }
+    put(fbBox, list.length ? h('h2', { style: 'margin-top:18px' }, '받은 첨삭') : null, list.map(fbCard)); paintHelper();
+  });
+  if (task.chat) listen('wchat/' + base, (obj) => {
+    const msgs = byKey(obj);
+    nUser = msgs.filter((m) => m.role === 'user').length;
+    const last = msgs[msgs.length - 1];
+    if (last && last.role === 'ai' && last.id !== lastAi) { lastAi = last.id; waitChat = 0; }
+    put(chatBox, msgs.length ? msgs.map((m) => h('div', { style: `max-width:85%;padding:8px 12px;border-radius:14px;white-space:pre-wrap;${m.role === 'user' ? 'align-self:flex-end;background:var(--brand);color:#fff' : 'align-self:flex-start;background:var(--soft)'}` }, m.text))
+      : h('p', { class: 'muted small' }, '아직 나눈 이야기가 없어요. 아래에 궁금한 것을 써서 보내 보세요.'),
+      waitChat && Date.now() - waitChat < 90000 ? h('div', { class: 'muted small', style: 'align-self:flex-start' }, 'AI가 생각하는 중…') : null);
+    chatBox.scrollTop = chatBox.scrollHeight; paintHelper();
+  });
+  window.onbeforeunload = () => { if (dirty) save(); };
+}
+
+// ── 교사 브라우저: AI 도우미(중계) ──
+const TAB_ID = Math.random().toString(36).slice(2);
+let relayUnsub = null, relayTimer = null, relayRunning = 0;
+const relaySeen = new Set(), relayWait = [];
+const relayOn = () => !!relayUnsub;
+function startRelay() {
+  if (relayUnsub || !user || user.isAnonymous) return;
+  const beat = () => set(R('wstatus'), { at: serverTimestamp() }).catch(() => {});
+  beat(); relayTimer = setInterval(beat, 20000);
+  relayUnsub = onValue(R('wq'), (snap) => { for (const [id, it] of Object.entries(snap.val() || {})) takeReq(id, it); }, () => {});
+}
+function stopRelay() {
+  if (!relayUnsub) return;
+  relayUnsub(); relayUnsub = null; clearInterval(relayTimer);
+  set(R('wstatus'), null).catch(() => {});
+}
+function takeReq(id, it) {
+  if (relaySeen.has(id)) return;
+  relaySeen.add(id);
+  if (srvNow() - (it.at || 0) > 180000 || !it.sid || !it.task) { remove(R('wq/' + id)).catch(() => {}); return; } // 너무 오래된 요청은 버림
+  if (it.by) return; // 다른 탭이 처리 중
+  relayWait.push([id, it]); pumpRelay();
+}
+async function pumpRelay() {
+  while (relayRunning < 3 && relayWait.length) {
+    const [id, it] = relayWait.shift();
+    relayRunning++;
+    (async () => {
+      try {
+        const tx = await runTransaction(R(`wq/${id}/by`), (cur) => (cur ? undefined : TAB_ID));
+        if (tx.committed) { await processReq(it); await remove(R('wq/' + id)); }
+      } catch (e) { remove(R('wq/' + id)).catch(() => {}); }
+      relayRunning--; pumpRelay();
+    })();
+  }
+}
+async function processReq(it) {
+  const base = `${it.task}/${it.sid}`;
+  const [task, w, cfg] = await Promise.all([val('wtasks/' + it.task), val('writing/' + base), val('private/ai')]);
+  if (!task || task.status !== 'open') return;
+  const text = (w && w.text) || '';
+  const sayChat = (t) => set(push(R('wchat/' + base)), { role: 'ai', text: t, at: serverTimestamp() });
+  const sayFb = (o) => set(push(R('wfb/' + base)), { ...o, by: 'self', at: Date.now() });
+  if (it.type === 'chat') {
+    if (!task.chat) return;
+    const msgs = byKey(await val('wchat/' + base));
+    if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return;
+    if (msgs.filter((m) => m.role === 'user').length > WLIMIT.chat) return sayChat('이 글쓰기에서 나눌 수 있는 이야기를 모두 나눴어요. 이제 지금까지 이야기한 것을 떠올리며 글을 다듬어 보세요.');
+    try { await sayChat(await chatReply(cfg, { task, text, history: msgs.slice(-24).map((m) => ({ role: m.role, text: m.text })) })); }
+    catch (e) { await sayChat('(지금은 답하기 어려워요. 잠시 뒤에 다시 보내 주세요. 계속 안 되면 선생님께 알려 주세요.)'); }
+  } else if (it.type === 'review') {
+    if (!task.selfReview) return;
+    if (Object.values((await val('wfb/' + base)) || {}).filter((f) => f.by === 'self').length >= WLIMIT.review) return;
+    if (text.trim().length < 30) return sayFb({ note: '글이 너무 짧아 첨삭하지 못했어요. 조금 더 쓴 뒤 다시 요청해 주세요.' });
+    try { const fb = await reviewWriting(cfg, { task, text }); delete fb.transcript; await sayFb(fb); }
+    catch (e) { await sayFb({ note: '지금은 첨삭을 받지 못했어요. 잠시 뒤 다시 요청해 주세요. 계속 안 되면 선생님께 알려 주세요.' }); }
+  }
+}
+
+// ── 교사: 글쓰기 과제 목록 ──
+function relayBadge() {
+  return h('div', { class: 'card row', style: relayOn() ? 'border-color:var(--ok)' : 'border-color:var(--warn)' },
+    h('span', null, h('b', null, relayOn() ? '🟢 AI 도우미 켜짐' : '⚪ AI 도우미 꺼짐'), h('span', { class: 'muted small' }, relayOn() ? ' — 이 선생님 화면이 열려 있는 동안 학생의 "AI와 이야기하기"와 "첨삭 받기"가 동작합니다. 수업 중에는 이 창을 닫지 마세요.' : ' — 학생이 AI 대화와 첨삭 요청을 쓸 수 없습니다.')),
+    h('span', { class: 'spacer' }),
+    h('button', { class: 'sm', onclick: () => { if (relayOn()) { LS.set('relayOff', '1'); stopRelay(); } else { LS.set('relayOff', null); startRelay(); } teacherHome(); } }, relayOn() ? '끄기' : '켜기'));
+}
+function writingTab() {
+  const list = h('div', null, h('p', { class: 'muted' }, '불러오는 중…'));
+  const title = h('input', { type: 'text', class: 'w240', placeholder: '예: 주장하는 글 쓰기' });
+  const create = async () => {
+    const t = title.value.trim();
+    if (!t) { toast('글쓰기 이름을 입력하세요'); return; }
+    const id = push(R('wtasks')).key;
+    await set(R('wtasks/' + id), { title: t, prompt: '', rubric: '', chat: true, selfReview: true, status: 'draft', createdAt: Date.now() });
+    T.wtask = id; teacherHome();
+  };
+  title.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
+  teacherShell(relayBadge(), h('div', { class: 'card row' }, h('label', null, '새 글쓰기'), title, h('button', { class: 'primary', onclick: create }, '만들기')), list);
+  listen('wtasks', (obj) => {
+    const tasks = byKey(obj).reverse();
+    put(list, tasks.length ? tasks.map((t) => h('div', { class: 'card exam-item' },
+      h('div', null, h('div', { class: 'title' }, t.title), h('div', { class: 'muted small' }, `AI 대화 ${t.chat ? '허용' : '금지'} · 학생 첨삭 요청 ${t.selfReview ? '허용' : '금지'}`), statusBadge(t.status === 'closed' ? 'closed' : t.status)),
+      h('span', { class: 'spacer' }), h('button', { class: 'primary', onclick: () => { T.wtask = t.id; teacherHome(); } }, '열기')))
+      : h('div', { class: 'card center muted' }, '아직 만든 글쓰기가 없습니다.'));
+  });
+}
+
+// ── 교사: 글쓰기 과제 한 개 ──
+async function wtaskPage() {
+  const id = T.wtask;
+  const task = await val('wtasks/' + id);
+  if (!task) { T.wtask = null; return teacherHome(); }
+  const students = await loadStudents(await val('students'));
+  let W = {}, FB = {}, CH = {}, busy = false;
+  const table = h('div');
+  const f = { title: task.title, prompt: task.prompt || '', rubric: task.rubric || '', chat: !!task.chat, selfReview: !!task.selfReview };
+  const saveTask = async (extra = {}) => { try { await update(R('wtasks/' + id), { title: f.title.trim() || task.title, prompt: f.prompt.trim(), rubric: f.rubric.trim(), chat: f.chat, selfReview: f.selfReview, ...extra }); toast('저장했습니다'); return true; } catch (e) { alertBox(errText(e)); return false; } };
+  const setStatus = async (st) => { if (await saveTask({ status: st })) teacherHome(); };
+
+  async function review(s, parts) {
+    const cfg = await val('private/ai');
+    const text = ((W[s.id] || {}).text || '').trim();
+    if (!parts && text.length < 30) throw new Error(`${s.label}: 글이 너무 짧아 첨삭할 수 없습니다.`);
+    const fb = await reviewWriting(cfg, { task: { ...task, ...f }, text: parts ? '' : text }, parts);
+    const upd = {};
+    if (parts && fb.transcript) upd[`writing/${id}/${s.id}`] = { text: fb.transcript, updatedAt: Date.now(), by: 'teacher' };
+    delete fb.transcript;
+    upd[`wfb/${id}/${s.id}/${push(R('wfb')).key}`] = { ...fb, by: 'teacher', at: Date.now() };
+    await update(R('/'), upd);
+  }
+  async function reviewAll() {
+    const todo = students.filter((s) => ((W[s.id] || {}).text || '').trim().length >= 30 && !FB[s.id]);
+    if (!todo.length || busy) return;
+    busy = true; paint();
+    let done = 0;
+    try { for (const s of todo) { await review(s); done++; } toast(`${done}명의 첨삭을 만들었습니다`); }
+    catch (e) { await alertBox((done ? `${done}명까지 만들고 멈췄습니다.\n` : '') + (e.message || String(e))); }
+    busy = false; paint();
+  }
+  // 학급 전체의 손글씨 PDF를 한 번에 올려 학생별로 나눠 담기
+  const bulkIn = h('input', { type: 'file', accept: 'application/pdf,image/png,image/jpeg,image/webp', multiple: true, style: 'display:none' });
+  bulkIn.addEventListener('change', async () => {
+    const files = [...bulkIn.files]; bulkIn.value = '';
+    if (!files.length || busy) return;
+    busy = true; paint(); toast('AI가 손글씨를 읽는 중… (쪽수에 따라 1~3분)');
+    let pieces = null;
+    try { pieces = await splitHandwriting(await val('private/ai'), await filesToParts(files)); } catch (e) { await alertBox(e.message || String(e)); }
+    busy = false; paint();
+    if (!pieces) return;
+    const nrm = (t) => String(t || '').replace(/\s+/g, '');
+    const used = new Set();
+    const guess = (pc) => { const s = students.find((x) => !used.has(x.id) && pc.no != null && x.no === pc.no) || students.find((x) => !used.has(x.id) && x.named && pc.name && (nrm(pc.name) === nrm(x.name) || nrm(pc.name).includes(nrm(x.name)))); if (s) used.add(s.id); return s ? s.id : ''; };
+    const sels = pieces.map((pc) => h('select', { value: guess(pc) }, h('option', { value: '' }, '(넣지 않음)'), students.map((x) => h('option', { value: x.id }, x.label))));
+    const ok = await dialog(h('div', null, h('h2', null, `${pieces.length}명의 글을 찾았습니다`),
+      h('p', { class: 'muted small' }, '종이에 적힌 번호·이름으로 학생을 맞춰 보았습니다. 누구의 글인지 확인하고, 틀렸으면 고쳐 주세요. 이미 글이 있는 학생은 새로 읽은 글로 바뀝니다.'),
+      h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['쪽', '종이에 적힌 번호·이름', '누구의 글', '읽은 글 (앞부분)'].map((t) => h('th', { class: 'l' }, t)))),
+        h('tbody', null, pieces.map((pc, i) => h('tr', null, h('td', { class: 'l' }, pc.pages || '-'), h('td', { class: 'l' }, [pc.no != null ? pc.no + '번' : '', pc.name || ''].filter(Boolean).join(' ') || h('span', { class: 'muted' }, '(안 보임)')), h('td', { class: 'l' }, sels[i]), h('td', { class: 'wrap' }, pc.text.slice(0, 80) + (pc.text.length > 80 ? '…' : ''))))))) ),
+      [{ label: '취소', value: false }, { label: '학생 글로 저장', value: true, class: 'primary' }]);
+    if (!ok) return;
+    const chosen = sels.map((el) => el.value);
+    const dup = chosen.find((v, i) => v && chosen.indexOf(v) !== i);
+    if (dup) { await alertBox(`${students.find((x) => x.id === dup).label} 학생이 두 번 선택되었습니다. 다시 올려서 한 명씩만 골라 주세요.`); return; }
+    const upd = {};
+    pieces.forEach((pc, i) => { if (chosen[i]) upd[`writing/${id}/${chosen[i]}`] = { text: pc.text.slice(0, 20000), updatedAt: Date.now(), by: 'teacher' }; });
+    const n = Object.keys(upd).length;
+    if (!n) return;
+    try { await update(R('/'), upd); } catch (e) { await alertBox(errText(e)); return; }
+    Object.entries(upd).forEach(([k, v]) => { W[k.split('/')[2]] = v; });
+    paint();
+    if (await confirmBox(`${n}명의 글을 저장했습니다.\n이어서 아직 첨삭을 받지 않은 학생의 글을 모두 AI로 첨삭할까요?`, '모두 AI 첨삭')) reviewAll();
+  });
+  async function detail(s) {
+    const w = W[s.id] || {}, fbs = byKey(FB[s.id]).reverse(), chat = byKey(CH[s.id]);
+    const ta = h('textarea', { rows: 8, value: w.text || '', placeholder: '학생의 글. 종이에 쓴 글이면 여기에 붙여 넣거나, 아래에서 사진·PDF를 올리면 AI가 읽어서 옮겨 줍니다.' });
+    const fileIn = h('input', { type: 'file', accept: 'application/pdf,image/png,image/jpeg,image/webp', multiple: true });
+    const comment = h('textarea', { rows: 2, value: (fbs[0] || {}).comment || '', placeholder: '가장 최근 첨삭에 덧붙일 선생님 한마디 (선택)' });
+    const act = await dialog(h('div', null, h('h2', null, s.label),
+      h('p', null, h('label', null, '학생 글'), ta),
+      h('p', { class: 'small' }, h('label', null, '손글씨 사진·PDF 올리기 '), fileIn),
+      fbs.length ? [h('p', null, h('label', null, '선생님 한마디'), comment), h('h3', null, `받은 첨삭 ${fbs.length}개`), fbs.map(fbCard)] : h('p', { class: 'muted small' }, '아직 받은 첨삭이 없습니다.'),
+      chat.length ? [h('h3', { style: 'margin-top:14px' }, `AI와 나눈 이야기 (${chat.length}개)`), h('div', { class: 'tablewrap' }, h('table', null, h('tbody', null, chat.map((m) => h('tr', null, h('td', { style: 'width:70px' }, m.role === 'user' ? '학생' : 'AI'), h('td', { class: 'wrap', style: 'max-width:none;white-space:pre-wrap' }, m.text))))))] : null),
+      [{ label: '닫기', value: 'close' }, { label: '글·한마디 저장', value: 'save' }, { label: '저장하고 AI 첨삭', value: 'ai', class: 'primary' }]);
+    if (act === 'close') return;
+    try {
+      const files = [...fileIn.files];
+      const upd = {};
+      if (ta.value !== (w.text || '')) { upd[`writing/${id}/${s.id}`] = { text: ta.value.slice(0, 20000), updatedAt: Date.now(), by: 'teacher' }; W[s.id] = { ...w, text: ta.value }; }
+      if (fbs.length && comment.value.trim() !== ((fbs[0] || {}).comment || '')) upd[`wfb/${id}/${s.id}/${fbs[0].id}/comment`] = comment.value.trim() || null;
+      if (Object.keys(upd).length) await update(R('/'), upd);
+      if (act === 'ai') { toast('AI가 첨삭하는 중… (1~2분)'); await review(s, files.length ? await filesToParts(files) : null); toast('첨삭을 만들어 학생 화면에 보냈습니다'); }
+      else toast('저장했습니다');
+    } catch (e) { await alertBox(e.message || String(e)); }
+  }
+  function paint() {
+    const rows = students.map((s) => { const w = W[s.id] || {}; return { s, len: (w.text || '').length, at: w.updatedAt, nfb: Object.keys(FB[s.id] || {}).length, nch: Object.values(CH[s.id] || {}).filter((m) => m.role === 'user').length }; });
+    const todo = rows.filter((r) => r.len >= 30 && !r.nfb).length;
+    put(table, h('div', { class: 'card row' },
+      h('span', { class: 'stat' }, h('b', null, rows.filter((r) => r.len).length), ` / ${students.length}명 글 씀`), h('span', { class: 'stat' }, h('b', null, rows.filter((r) => r.nfb).length), '명 첨삭 받음'), h('span', { class: 'spacer' }),
+      h('button', { disabled: busy, onclick: () => bulkIn.click() }, '📄 손글씨 PDF 한꺼번에 올리기'), bulkIn,
+      h('button', { class: 'primary', disabled: busy || !todo, onclick: reviewAll }, busy ? 'AI가 첨삭하는 중…' : `아직 첨삭 안 받은 학생 모두 AI 첨삭 (${todo}명)`)),
+      h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, ['번호', '이름', '글자 수', '마지막 저장', 'AI와 대화', '첨삭'].map((t, i) => h('th', { class: i === 1 ? 'l' : '' }, t)))),
+        h('tbody', null, rows.map((r) => h('tr', { class: 'clickable', onclick: () => detail(r.s) }, h('td', null, r.s.no), h('td', { class: 'l' }, r.s.name), h('td', null, r.len || '-'), h('td', null, fmtTime(r.at) || '-'), h('td', null, r.nch ? r.nch + '번' : '-'), h('td', null, r.nfb ? h('span', { class: 'badge open' }, r.nfb + '번') : '-')))))),
+      h('p', { class: 'muted small' }, '"손글씨 PDF 한꺼번에 올리기"는 여러 학생의 글이 담긴 스캔 파일을 AI가 읽어 학생별로 나눠 담습니다(합계 14MB 이하, 쪽수가 많으면 나눠 올리세요). 학생 줄을 누르면 글, 받은 첨삭, AI와 나눈 이야기를 모두 볼 수 있고, 글을 대신 올리거나(붙여 넣기·사진·PDF) AI 첨삭을 받아 줄 수 있습니다. AI에는 학생 이름을 보내지 않습니다.'));
+  }
+  teacherShell(
+    h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => { T.wtask = null; teacherHome(); } }, '← 글쓰기 목록'), h('h2', { style: 'margin:0' }, task.title), statusBadge(task.status)),
+    relayBadge(),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('label', null, '이름'), h('input', { type: 'text', class: 'w240', value: f.title, oninput: (e) => { f.title = e.target.value; } }),
+        h('label', null, h('input', { type: 'checkbox', checked: f.chat, onchange: (e) => { f.chat = e.target.checked; } }), ' 학생이 AI와 이야기하며 글 다듬기'),
+        h('label', null, h('input', { type: 'checkbox', checked: f.selfReview, onchange: (e) => { f.selfReview = e.target.checked; } }), ` 학생이 직접 AI 첨삭 받기 (학생당 ${WLIMIT.review}번)`)),
+      h('p', null, h('label', null, '쓸 내용 (학생에게 보이는 안내)'), h('textarea', { rows: 3, value: f.prompt, placeholder: '예) 학교에서 스마트폰 사용을 허용해야 하는지에 대해 자신의 주장과 근거 두 가지 이상을 들어 글을 써 봅시다.', oninput: (e) => { f.prompt = e.target.value; } })),
+      h('p', null, h('label', null, '평가 기준 (선택 · 학생에게 보이고, AI 첨삭도 이 기준을 따릅니다)'), h('textarea', { rows: 3, value: f.rubric, placeholder: '예) 주장이 분명한가 / 근거가 주장을 뒷받침하는가 / 문단이 잘 나뉘어 있는가 / 맞춤법과 문장이 바른가', oninput: (e) => { f.rubric = e.target.value; } })),
+      h('div', { class: 'row' }, h('button', { onclick: () => saveTask() }, '저장'),
+        task.status !== 'open' ? h('button', { class: 'ok', onclick: () => setStatus('open') }, task.status === 'closed' ? '저장하고 다시 열기' : '저장하고 학생에게 열기') : h('button', { onclick: async () => { if (await confirmBox('글쓰기를 마감할까요? 학생은 더 이상 글을 고칠 수 없습니다.', '마감')) setStatus('closed'); } }, '마감하기'),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'danger sm', onclick: async () => { if (await confirmBox(`"${task.title}" 글쓰기를 삭제할까요?\n학생 글, 첨삭, 대화가 모두 지워지며 되돌릴 수 없습니다.`, '삭제', 'danger')) { await update(R('/'), { [`wtasks/${id}`]: null, [`writing/${id}`]: null, [`wfb/${id}`]: null, [`wchat/${id}`]: null }); T.wtask = null; teacherHome(); } } }, '삭제'))),
+    table);
+  paint();
+  listen('writing/' + id, (v) => { W = v || {}; paint(); });
+  listen('wfb/' + id, (v) => { FB = v || {}; paint(); });
+  listen('wchat/' + id, (v) => { CH = v || {}; paint(); });
 }
