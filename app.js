@@ -243,7 +243,7 @@ function studentExamList(me) {
     box.replaceChildren(...open.map((e, i) => {
       const s = subs[i];
       let badge, label = '답안 작성하기', cls = 'primary';
-      if (!s.ok) { badge = h('span', { class: 'badge bad' }, '다른 기기에서 사용 중'); label = null; }
+      if (!s.ok || (s.v && s.v.owner && s.v.owner !== user.uid)) { badge = h('span', { class: 'badge bad' }, '다른 기기에서 사용 중'); label = null; }
       else if (s.v && s.v.submitted) { badge = h('span', { class: 'badge open' }, '제출 완료'); label = '제출한 답안 보기'; cls = ''; }
       else if (s.v) { badge = h('span', { class: 'badge warn' }, '작성 중 (아직 제출 안 함)'); label = '이어서 작성하기'; }
       else badge = h('span', { class: 'badge' }, '아직 안 풀었어요');
@@ -1164,7 +1164,7 @@ async function studentResult(me, exam) {
   const base = `${exam.id}/${me.id}`;
   let res, sub, refl;
   try { [res, sub, refl] = await Promise.all([val('results/' + base), val('subs/' + base), val('reflect/' + base)]); }
-  catch (e) { await alertBox('결과를 불러오지 못했습니다. 시험을 본 기기에서 열어 주세요.'); return studentExamList(me); }
+  catch (e) { await alertBox('결과를 불러오지 못했습니다.\n시험을 본 기기가 아니라면 선생님께 알려 주세요.'); return studentExamList(me); }
   if (!res) { await alertBox('아직 결과가 준비되지 않았습니다.'); return studentExamList(me); }
   const qs = exam.questions, items = toList(res.items, qs.length).map((it) => it || { p: 0, s: -1, w: 0 });
   const wrong = items.map((it, i) => (it.w ? i : -1)).filter((i) => i >= 0);

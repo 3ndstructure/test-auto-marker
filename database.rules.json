@@ -39,7 +39,7 @@
       ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
       "$exam": {
         "$student": {
-          ".read": "auth != null && (!data.exists() || data.child('owner').val() === '' || data.child('owner').val() === auth.uid)",
+          ".read": "auth != null && (!data.exists() || data.child('owner').val() === '' || data.child('owner').val() === auth.uid || (root.child('pins/' + $student).exists() && root.child('claims/' + auth.uid + '/sid').val() === $student && root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + $student).val()))",
           ".write": "auth != null && root.child('exams/' + $exam + '/status').val() === 'open' && root.child('students/' + $student).exists() && newData.exists() && newData.child('owner').val() === auth.uid && (!data.exists() || data.child('owner').val() === '' || data.child('owner').val() === auth.uid) && (data.child('submitted').val() !== true || root.child('exams/' + $exam + '/allowWithdraw').val() === true) && root.child('claims/' + auth.uid + '/sid').val() === $student && (!root.child('pins/' + $student).exists() || root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + $student).val())"
         }
       }
@@ -49,7 +49,7 @@
       ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
       "$exam": {
         "$student": {
-          ".read": "auth != null && root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid"
+          ".read": "auth != null && (root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid || (root.child('claims/' + auth.uid + '/sid').val() === $student && ((root.child('pins/' + $student).exists() && root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + $student).val()) || (!root.child('pins/' + $student).exists() && root.child('subs/' + $exam + '/' + $student + '/owner').val() === ''))))"
         }
       }
     },
@@ -58,7 +58,7 @@
       ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
       "$exam": {
         "$student": {
-          ".read": "auth != null && root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid"
+          ".read": "auth != null && (root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid || (root.child('claims/' + auth.uid + '/sid').val() === $student && ((root.child('pins/' + $student).exists() && root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + $student).val()) || (!root.child('pins/' + $student).exists() && root.child('subs/' + $exam + '/' + $student + '/owner').val() === ''))))"
         }
       }
     },
@@ -67,8 +67,8 @@
       ".write": "auth != null && root.child('meta/teacherUid').val() === auth.uid",
       "$exam": {
         "$student": {
-          ".read": "auth != null && root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid",
-          ".write": "auth != null && root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid && root.child('exams/' + $exam + '/status').val() === 'closed' && root.child('exams/' + $exam + '/released').val() === true && newData.exists() && newData.child('owner').val() === auth.uid && data.child('submitted').val() !== true"
+          ".read": "auth != null && (root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid || (root.child('claims/' + auth.uid + '/sid').val() === $student && ((root.child('pins/' + $student).exists() && root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + $student).val()) || (!root.child('pins/' + $student).exists() && root.child('subs/' + $exam + '/' + $student + '/owner').val() === ''))))",
+          ".write": "auth != null && (root.child('subs/' + $exam + '/' + $student + '/owner').val() === auth.uid || (root.child('claims/' + auth.uid + '/sid').val() === $student && ((root.child('pins/' + $student).exists() && root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + $student).val()) || (!root.child('pins/' + $student).exists() && root.child('subs/' + $exam + '/' + $student + '/owner').val() === '')))) && root.child('exams/' + $exam + '/status').val() === 'closed' && root.child('exams/' + $exam + '/released').val() === true && newData.exists() && newData.child('owner').val() === auth.uid && data.child('submitted').val() !== true"
         }
       }
     },
@@ -78,7 +78,7 @@
       "$exam": {
         "$uid": {
           ".read": "auth != null && auth.uid === $uid",
-          ".write": "auth != null && auth.uid === $uid && newData.isString() && root.child('reflect/' + $exam + '/' + newData.val() + '/submitted').val() === true && root.child('subs/' + $exam + '/' + newData.val() + '/owner').val() === auth.uid"
+          ".write": "auth != null && auth.uid === $uid && newData.isString() && root.child('reflect/' + $exam + '/' + newData.val() + '/submitted').val() === true && (root.child('subs/' + $exam + '/' + newData.val() + '/owner').val() === auth.uid || (root.child('claims/' + auth.uid + '/sid').val() === newData.val() && ((root.child('pins/' + newData.val()).exists() && root.child('claims/' + auth.uid + '/pin').val() === root.child('pins/' + newData.val()).val()) || (!root.child('pins/' + newData.val()).exists() && root.child('subs/' + $exam + '/' + newData.val() + '/owner').val() === ''))))"
         }
       }
     },
